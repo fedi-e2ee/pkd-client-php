@@ -30,9 +30,13 @@ use GuzzleHttp\{
     Handler\MockHandler,
     HandlerStack,
     Middleware,
-    Psr7\Response
+    Psr7\Response,
+    Psr7\Utils
 };
-use ParagonIE\ConstantTime\Base64UrlSafe;
+use ParagonIE\ConstantTime\{
+    Base32,
+    Base64UrlSafe
+};
 use ParagonIE\HPKE\{
     Factory,
     KEM\PQKEM\DecapsKey
@@ -51,6 +55,7 @@ use function array_map,
     random_bytes,
     sodium_crypto_box_keypair,
     sodium_crypto_box_publickey,
+    str_repeat,
     strtolower,
     time;
 
@@ -439,14 +444,50 @@ class PublishTraitTest extends TestCase
     /**
      * @throws Throwable
      */
+    public function testRevokeAuxDataUsesCanonicalIdentifier(): void
+    {
+        $this->withRecentMerkleRoot(Wire::EMPTY);
+        $id = Wire::auxId('age-v1', Directory::AGE);
+        $legacy = Base32::encodeUnpadded(Base64UrlSafe::decodeNoPadding($id));
+        foreach ([$id, $legacy] as $input) {
+            foreach ([null, Directory::AGE] as $data) {
+                $bundle = $this->createRevokeAuxData(Directory::ALICE, 'age-v1', $data, $input);
+                $this->assertSame($id, $bundle->getMessage()['aux-id']);
+                $this->assertSame($data !== null, isset($bundle->getMessage()['aux-data']));
+            }
+        }
+
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Auxiliary identifier mismatch');
+        $this->createRevokeAuxData(Directory::ALICE, 'age-v1', 'other', $legacy);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    private function acknowledgement(string $path): Response
+    {
+        $field = $path === 'burndown' ? 'status' : 'success';
+        return TestHelper::createSignedJsonResponse(
+            $this->http,
+            [$field => true, 'time' => (string) time()],
+            'fedi-e2ee:v1/api/' . $path
+        );
+    }
+
+    /**
+     * @throws Throwable
+     */
     public function testPublishBundleSendsPlaintextForBurnDown(): void
     {
         $client = new InstanceClient($this->url, $this->pk, sk: $this->sk);
-        $client->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([new Response()]));
+        $ack = $this->acknowledgement('burndown');
+        $client->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([$ack]));
         $reset = $client->burnDown(Directory::BOB, Directory::ALICE);
         $response = $client->publish($reset, $this->http);
 
         $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame((string) $ack->getBody(), $response->getBody()->getContents());
         $this->assertSame($reset, (string) $this->requests[0]['request']->getBody());
         $this->assertSame('fedi-e2ee:v1-plaintext-message', json_decode($reset, true)['!pkd-context']);
     }
@@ -671,12 +712,12 @@ class PublishTraitTest extends TestCase
     {
         $instance = new InstanceClient(Directory::LOG, $this->http->getPublicKey(), sk: $this->sk);
         $instance->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([
-            new Response(),
+            $this->acknowledgement('burndown'),
             $this->advertisement(),
-            new Response(),
+            $this->acknowledgement('totp/enroll'),
             $this->advertisement(),
-            new Response(),
-            new Response()
+            $this->acknowledgement('totp/rotate'),
+            $this->acknowledgement('totp/disenroll')
         ]));
         $reset = $instance->burnDown(Directory::BOB, Directory::ALICE, '12345678');
         $instance->publish($reset, $this->http);
@@ -704,6 +745,85 @@ class PublishTraitTest extends TestCase
             $this->assertSame('/api/totp/' . strtolower($action), $post->getUri()->getPath());
             $this->assertTrue((new HttpSignature())->verifyBody($this->http->getPublicKey(), $post));
         }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testOperatorRequestsRejectInvalidAcknowledgements(): void
+    {
+        $client = new InstanceClient($this->url, $this->pk, sk: $this->sk);
+        $client->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([
+            $this->advertisement(),
+            $this->advertisement()
+        ]));
+        $requests = ['burndown' => $client->burnDown(Directory::BOB, Directory::ALICE)];
+        $id = Base64UrlSafe::encodeUnpadded(random_bytes(32));
+        foreach (['Enroll', 'Rotate', 'Disenroll'] as $action) {
+            $requests['totp/' . strtolower($action)] = $client->totp(
+                'TOTP-' . $action,
+                Directory::ALICE,
+                $id,
+                '12345678',
+                random_bytes(32),
+                '87654321',
+                '01234567'
+            );
+        }
+
+        $headers = ['Content-Type' => 'application/json'];
+        $wrongKey = SecretKey::generate('ed25519');
+        $client->withHttpSignatures(['sig1' => $this->pk], maxAge: 60, skew: 10);
+        foreach ($requests as $path => $request) {
+            $valid = $this->acknowledgement($path);
+            $body = (string) $valid->getBody();
+            $context = 'fedi-e2ee:v1/api/' . $path;
+            $field = $path === 'burndown' ? 'status' : 'success';
+            $time = (string) time();
+            $bad = [
+                'unsigned' => new Response(200, $headers, $body),
+                'wrong key' => TestHelper::createSignedResponse($wrongKey, 200, $headers, $body),
+                'changed body' => $valid->withBody(Utils::streamFor($body . ' ')),
+                'changed status' => $valid->withStatus(202),
+                'unexpected status' => TestHelper::createSignedResponse($this->http, 202, $headers, $body),
+                'malformed' => TestHelper::createSignedResponse($this->http, 200, $headers, '{'),
+                'oversized' => TestHelper::createSignedResponse(
+                    $this->http,
+                    200,
+                    $headers,
+                    $body . str_repeat(' ', 16777216)
+                ),
+                'wrong context' => TestHelper::createSignedJsonResponse(
+                    $this->http,
+                    [$field => true, 'time' => $time],
+                    $context . '/other'
+                ),
+            ];
+            foreach ([
+                'stale' => [$field => true, 'time' => (string) (time() - 120)],
+                'future' => [$field => true, 'time' => (string) (time() + 25)],
+                'invalid time' => [$field => true, 'time' => 123],
+                'failure' => [$field => false, 'time' => $time],
+                'invalid result' => [$field => 'true', 'time' => $time],
+                'missing result' => ['time' => $time],
+            ] as $reason => $data) {
+                $bad[$reason] = TestHelper::createSignedJsonResponse($this->http, $data, $context);
+            }
+            foreach ($bad as $reason => $response) {
+                $client->setHttpClient($this->createMockClient([$response]));
+                try {
+                    $client->publish($request, $this->http);
+                    $this->fail("Accepted $reason acknowledgement for $path");
+                } catch (ClientException $e) {
+                    $this->assertNotEmpty($e->getMessage());
+                }
+            }
+        }
+
+        $client->withHttpSignatures(['sig1' => $this->pk, 'sig2' => $wrongKey->getPublicKey()]);
+        $client->setHttpClient($this->createMockClient([$this->acknowledgement('burndown')]));
+        $this->expectException(ClientException::class);
+        $client->publish($requests['burndown'], $this->http);
     }
 
     /**

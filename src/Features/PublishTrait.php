@@ -58,7 +58,8 @@ use function base64_encode,
     str_contains,
     str_starts_with,
     strlen,
-    substr;
+    substr,
+    time;
 
 /**
  * Methods that clients will use for pushing messages to the Public key Directory
@@ -196,7 +197,47 @@ trait PublishTrait
         if (!($signed instanceof RequestInterface)) {
             throw new ClientException('Expected a signed request');
         }
-        return $http->sendRequest($signed);
+        if ($mediaType === 'application/activity+json') {
+            return $http->sendRequest($signed);
+        }
+
+        $response = $this->authenticatedResponse(
+            $http->send(
+                $signed,
+                [
+                    'allow_redirects' => false,
+                    'http_errors' => false,
+                    'decode_content' => false,
+                    'headers' => [
+                        'Accept' => 'application/json',
+                        'Accept-Encoding' => 'identity'
+                    ],
+                    'stream' => true,
+                ]
+            )
+        );
+        if ($response->getStatusCode() !== 200) {
+            throw new ClientException('Unexpected publication response status');
+        }
+        $message = $this->parseDirectoryObject($response);
+        $expected = $totpField === null ? 'fedi-e2ee:v1/api/burndown' : $context;
+        if (Wire::field($message, '!pkd-context') !== $expected) {
+            throw new ClientException('Unexpected publication context');
+        }
+        $timestamp = Wire::timestamp($message, 'time');
+        $now = time();
+        if ($timestamp < $now - $this->httpMaxAge) {
+            throw new ClientException('Publication response is too old');
+        }
+        if ($timestamp > $now + $this->httpSkew) {
+            throw new ClientException('Publication response is in the future');
+        }
+        $field = $totpField === null ? 'status' : 'success';
+        if (($message->$field ?? null) !== true) {
+            throw new ClientException('Publication was not acknowledged');
+        }
+        $response->getBody()->rewind();
+        return $response;
     }
 
     /** @phpstan-assert SecretKey $this->sk */

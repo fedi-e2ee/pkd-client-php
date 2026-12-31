@@ -3,24 +3,34 @@ declare(strict_types=1);
 namespace FediE2EE\PKD\IntegrationTests;
 
 use FediE2EE\PKD\Crypto\Exceptions\CryptoException;
-use FediE2EE\PKD\Crypto\Enums\ProtocolVersion;
 use FediE2EE\PKD\Crypto\Merkle\{
     InclusionProof,
     Tree
 };
 use FediE2EE\PKD\Crypto\Protocol\{
     Bundle,
-    EncryptedActions\EncryptedBurnDown,
+    Cosignature,
     LogEntry,
     Parser,
-    SignedMessage
+    ProtocolPayload
 };
 use FediE2EE\PKD\Crypto\{
     PublicKey,
     SecretKey
 };
+use FediE2EE\PKD\Exceptions\ClientException;
+use FediE2EE\PKD\Extensions\{
+    ExtensionInterface,
+    Registry
+};
 use FediE2EE\PKD\ReadOnlyClient;
-use FediE2EE\PKD\Verification\Wire;
+use FediE2EE\PKD\Verification\{
+    Policy,
+    Record,
+    ReplayState,
+    StateStore,
+    Wire
+};
 use JsonException;
 use ParagonIE\ConstantTime\Base64UrlSafe;
 use ParagonIE\HPKE\Factory;
@@ -38,7 +48,20 @@ use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use SodiumException;
 use Throwable;
-use function array_map, count, file_exists, file_get_contents, json_decode, str_repeat, strlen, substr;
+use function array_column,
+    array_keys,
+    array_map,
+    count,
+    file_get_contents,
+    hash,
+    in_array,
+    json_decode,
+    json_encode,
+    str_replace,
+    str_starts_with,
+    strlen,
+    substr,
+    sys_get_temp_dir;
 
 /**
  * Test vector-based tests for PKD client.
@@ -47,10 +70,14 @@ use function array_map, count, file_exists, file_get_contents, json_decode, str_
  * that a PKD server would serve after processing the test vector steps.
  */
 #[CoversClass(ReadOnlyClient::class)]
+#[CoversClass(Record::class)]
+#[CoversClass(ReplayState::class)]
 #[Group('integration')]
 #[Group('test-vectors')]
 class VectorsTest extends TestCase
 {
+    // pkd-server-php@c853c4ed511c72603178efe81c1705409659d2a0, tests/TestVectors/test-vectors.json
+    private const TEST_VECTORS_SHA256 = '2b697a995f301e748e3dd410e74725591960c179a99cc69f019fb4be3046d3d8';
     private const TEST_VECTORS_PATH = __DIR__ . '/../TestVectors/test-vectors.json';
 
     /** @var array<string, mixed>|null */
@@ -65,15 +92,12 @@ class VectorsTest extends TestCase
             return self::$vectors;
         }
 
-        if (!file_exists(self::TEST_VECTORS_PATH)) {
-            throw new RuntimeException(
-                'Test vectors not found at: ' . self::TEST_VECTORS_PATH . "\n" .
-                'Please run: cp path/to/vectorgen/output/test-vectors.json tests/TestVectors/'
-            );
-        }
         $raw = file_get_contents(self::TEST_VECTORS_PATH);
         if ($raw === false) {
             throw new RuntimeException('Failed to read test vectors');
+        }
+        if (hash('sha256', str_replace("\r\n", "\n", $raw)) !== self::TEST_VECTORS_SHA256) {
+            throw new RuntimeException('Unexpected PKD test vector digest');
         }
         self::$vectors = json_decode(
             $raw,
@@ -96,14 +120,17 @@ class VectorsTest extends TestCase
      * @return PublicKey[]
      * @throws CryptoException
      */
-    private static function identityPublicKeys(array $tc): array
+    private static function peerPublicKeys(array $tc): array
     {
         $keys = [];
         foreach ($tc['identities'] as $actorUrl => $material) {
+            if (!str_starts_with($actorUrl, 'directory:')) {
+                continue;
+            }
             $pkBytes = Base64UrlSafe::decodeNoPadding(
                 $material['mldsa44']['public-key']
             );
-            $keys[$actorUrl] = new PublicKey($pkBytes, 'mldsa44');
+            $keys[substr($actorUrl, strlen('directory:'))] = new PublicKey($pkBytes, 'mldsa44');
         }
         return $keys;
     }
@@ -166,8 +193,7 @@ class VectorsTest extends TestCase
 
         if ($mt['leaf-count'] === 0) {
             $this->assertSame(
-                'pkd-mr-v1:'
-                . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
+                Wire::EMPTY,
                 $mt['root'],
                 "Empty tree root mismatch in {$tc['name']}"
             );
@@ -188,34 +214,79 @@ class VectorsTest extends TestCase
     #[DataProvider('provideTestCases')]
     public function testIncrementalMerkleRootChain(array $tc): void
     {
-        $tree = new Tree([], 'sha256');
+        $key = new PublicKey(Base64UrlSafe::decodeNoPadding($tc['server-keys']['sign-public-key']), 'mldsa44');
+        $policy = new Policy(
+            'https://pkd-b.example.com',
+            [$key],
+            ['W' => PublicKey::fromString(self::loadVectors()['signature-fixtures']['public-key'])],
+            1,
+            new StateStore(sys_get_temp_dir()),
+            peers: self::peerPublicKeys($tc)
+        );
+        $registry = new Registry();
+        $extension = $this->createStub(ExtensionInterface::class);
+        $extension->method('getAuxDataType')->willReturn('test');
+        $extension->method('isValid')->willReturn(true);
+        $registry->addAuxDataType($extension);
+        $state = ReplayState::restore($policy->logUrl, null, $policy);
 
         foreach ($tc['steps'] as $i => $step) {
-            $this->assertSame(
-                $step['merkle-root-before'],
-                $tree->getSize() === 0 ? Wire::FIRST : $tree->getEncodedRoot(),
-                "Root-before mismatch at step {$i} in {$tc['name']}"
+            $head = $state->head();
+            $this->assertSame($step['merkle-root-before'], $head->root, "Root before step {$i}");
+            $json = $step['signed-message'] ?: $step['protocol-message'];
+            $entry = LogEntry::fromEncoded($step['merkle-leaf']);
+            $row = (object) [
+                'encrypted-message' => ProtocolPayload::canonicalRecord($json),
+                'entry' => $step['merkle-leaf'],
+                'dir-signature' => Base64UrlSafe::encodeUnpadded($entry->signature),
+                'dir-publickeyhash' => Base64UrlSafe::encodeUnpadded($entry->keyHash),
+            ];
+            $bundle = Bundle::fromJson($json);
+            // Preserve the committed spelling of each attribute, including the public key prefix.
+            $fields = $bundle->getMessage();
+            $plain = $bundle->getSymmetricKeys()->decryptFields(
+                $fields,
+                $bundle->getRecentMerkleRoot(),
+                array_keys($fields)
             );
-
-            if ($step['expect-fail'] ?? false) {
-                // Rejected step: root must not change
-                $this->assertSame(
-                    $step['merkle-root-before'],
-                    $step['merkle-root-after'],
-                    "Failed step {$i} changed root in {$tc['name']}"
-                );
-            } else {
-                // Accepted step: add leaf and verify root.
-                // The tree stores the base64url string as the
-                // leaf value (not the decoded bytes).
-                $tree->addLeaf($step['merkle-leaf']);
-                $this->assertSame(
-                    $step['merkle-root-after'],
-                    $tree->getEncodedRoot(),
-                    "Root-after mismatch at step {$i}"
-                    . " in {$tc['name']}"
-                );
+            $row->message = (object) ['message' => (object) $plain];
+            $record = Record::verify($row, $head->size, $policy, $registry);
+            $created = $fields['time'] ?? '0';
+            // A rejected transition can leave a partially updated actor in the attempted replay.
+            $candidate = clone $state;
+            try {
+                $candidate->append($record, $step['merkle-root-after'], $created, $policy);
+                $state = $candidate;
+                $this->assertFalse($step['expect-fail'], $step['description']);
+            } catch (ClientException $e) {
+                $this->assertTrue($step['expect-fail'], $e->getMessage());
+                $this->assertSame($head->size, $candidate->head()->size);
             }
+            $this->assertSame($step['merkle-root-after'], $state->head()->root, "Root after step {$i}");
+        }
+
+        $expected = $tc['final-mapping'];
+        $saved = json_decode($state->export([], $policy), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame($expected['merkle-tree']['root'], $saved['root']);
+        $this->assertSame($expected['merkle-tree']['leaf-count'], $saved['size']);
+        $normalize = static fn (string $key): string => Wire::key($key)->toString();
+        $this->assertEqualsCanonicalizing(
+            array_map($normalize, $expected['globally-revoked-keys']),
+            array_keys($saved['global'])
+        );
+        $this->assertEqualsCanonicalizing(array_keys($expected['actors']), array_keys($saved['actors']));
+        foreach ($expected['actors'] as $actor => $fields) {
+            $this->assertSame($fields['fireproof'], $saved['actors'][$actor]['fireproof']);
+            $this->assertEqualsCanonicalizing(
+                array_map($normalize, array_column($fields['public-keys'], 'public-key')),
+                array_keys($state->active($actor, false))
+            );
+            $aux = [];
+            foreach ($state->active($actor, true) as $id => $row) {
+                $this->assertSame(Wire::auxId($row['type'], $row['data']), $id);
+                $aux[] = ['aux-type' => $row['type'], 'aux-data' => $row['data']];
+            }
+            $this->assertEqualsCanonicalizing($fields['aux-data'], $aux);
         }
     }
 
@@ -268,7 +339,7 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * Every step's signed-message must parse as a valid Bundle.
+     * Third-party revocations carry a token in the protocol message instead of a signed bundle.
      *
      * @throws Throwable
      */
@@ -278,7 +349,12 @@ class VectorsTest extends TestCase
         int $stepIdx,
         array $step,
     ): void {
-        $bundle = Bundle::fromJson($step['signed-message']);
+        $bundle = Bundle::fromJson($step['signed-message'] ?: $step['protocol-message']);
+        if ($bundle->getAction() === 'RevokeKeyThirdParty') {
+            $this->assertSame('', $step['signed-message']);
+            $this->assertNotEmpty($bundle->getRevocationToken());
+            return;
+        }
         $this->assertNotEmpty(
             $bundle->getAction(),
             "Empty action at step {$stepIdx} in {$tc['name']}"
@@ -292,48 +368,13 @@ class VectorsTest extends TestCase
     /**
      * @throws Throwable
      */
-    #[DataProvider('provideStepsForSignature')]
-    public function testSignedMessageSignatureVerification(
-        array $tc,
-        int $stepIdx,
-        array $step,
-    ): void {
-        $bundle = Bundle::fromJson($step['signed-message']);
-        if ($bundle->getAction() === 'BurnDown') {
-            $raw = json_decode($step['signed-message'], true, 512, JSON_THROW_ON_ERROR);
-            $signedMsg = new SignedMessage(
-                new EncryptedBurnDown($raw['message']),
-                $raw['recent-merkle-root'],
-                Base64UrlSafe::decodeNoPadding($raw['signature']),
-                ProtocolVersion::default(),
-            );
-        } else {
-            $signedMsg = $bundle->toSignedMessage();
-        }
-        $identityKeys = self::identityPublicKeys($tc);
-
-        $serverPkBytes = Base64UrlSafe::decodeNoPadding(
-            $tc['server-keys']['sign-public-key']
-        );
-        $allKeys = $identityKeys;
-        $allKeys['__server__'] = new PublicKey(
-            $serverPkBytes,
-            'mldsa44'
-        );
-
-        $verified = false;
-        foreach ($allKeys as $key) {
-            if ($signedMsg->verify($key)) {
-                $verified = true;
-                break;
-            }
-        }
-
-        $this->assertTrue(
-            $verified,
-            "Signature verification failed for step {$stepIdx}"
-            . " ({$step['description']}) in {$tc['name']}"
-        );
+    public function testSavedSignatureContexts(): void
+    {
+        $fixtures = self::loadVectors()['signature-fixtures'];
+        $key = PublicKey::fromString($fixtures['public-key']);
+        $head = Cosignature::verifyCosignature($key, $fixtures['cosign']['cosigned']);
+        $this->assertSame(Wire::EMPTY, $head['merkle-root']);
+        $this->assertTrue(ProtocolPayload::verifyTotp(json_encode($fixtures['totp-disenroll']), $key));
     }
 
     /**
@@ -351,7 +392,7 @@ class VectorsTest extends TestCase
             if ($step['expect-fail'] ?? false) {
                 continue;
             }
-            $stepLeaf = $step['merkle-leaf'];
+            $stepLeaf = Base64UrlSafe::decodeNoPadding($step['merkle-leaf']);
             $this->assertArrayHasKey(
                 $leafIdx,
                 $finalLeaves,
@@ -414,13 +455,9 @@ class VectorsTest extends TestCase
         array $step,
     ): void {
         $hpkeWrapped = $step['hpke-wrapped-message'] ?? '';
-        // BurnDown is sent unencrypted
-        $action = json_decode(
-            $step['signed-message'],
-            true
-        )['action'];
-        if ($action === 'BurnDown') {
-            $this->assertSame('', $hpkeWrapped, "Unexpected encrypted reset at step {$stepIdx}");
+        $action = json_decode($step['protocol-message'], true, flags: JSON_THROW_ON_ERROR)['action'];
+        if (in_array($action, ['BurnDown', 'Checkpoint', 'RevokeKeyThirdParty'], true)) {
+            $this->assertSame('', $hpkeWrapped, "Unexpected encrypted message at step {$stepIdx}");
             return;
         }
         $this->assertNotSame('', $hpkeWrapped, "Missing encrypted message at step {$stepIdx}");
@@ -509,9 +546,7 @@ class VectorsTest extends TestCase
     public function testVectorVersion(): void
     {
         $vecs = self::loadVectors();
-        $this->assertArrayHasKey('version', $vecs);
-        $this->assertIsString($vecs['version']);
-        $this->assertNotEmpty($vecs['version']);
+        $this->assertSame('0.9.0', $vecs['version']);
     }
 
     /**
@@ -520,7 +555,18 @@ class VectorsTest extends TestCase
     public function testVectorHasTestCases(): void
     {
         $vecs = self::loadVectors();
-        $this->assertArrayHasKey('test-cases', $vecs);
-        $this->assertNotEmpty($vecs['test-cases']);
+        $this->assertCount(15, $vecs['test-cases']);
+        $accepted = $rejected = 0;
+        foreach ($vecs['test-cases'] as $case) {
+            foreach ($case['steps'] as $step) {
+                if ($step['expect-fail']) {
+                    ++$rejected;
+                } else {
+                    ++$accepted;
+                }
+            }
+        }
+        $this->assertSame(39, $accepted);
+        $this->assertSame(10, $rejected);
     }
 }

@@ -230,9 +230,9 @@ trait ProtocolTrait
     ): Bundle {
         $recent = $this->preamble();
         if ($auxDataId !== null) {
-            $normalized = Wire::normalizeAuxId($auxDataId);
+            $auxDataId = Wire::normalizeAuxId($auxDataId);
             if ($data !== null) {
-                if ($normalized !== Wire::auxId($type, $data)) {
+                if ($auxDataId !== Wire::auxId($type, $data)) {
                     throw new ClientException('Auxiliary identifier mismatch');
                 }
             }

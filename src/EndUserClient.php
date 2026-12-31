@@ -2,27 +2,38 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD;
 
-use FediE2EE\PKD\Crypto\{
-    PublicKey,
-    SecretKey,
+use FediE2EE\PKD\{
+    Exceptions\ClientException,
+    Extensions\Registry,
+    Exceptions\UnknownState,
+    Verification\Wire
 };
-use FediE2EE\PKD\Exceptions\ClientException;
+use ParagonIE\Certainty\Exception\CertaintyException;
+use ParagonIE\HPKE\HPKEException;
+use FediE2EE\PKD\Crypto\{
+    Protocol\CanonicalJson,
+    PublicKey,
+    Revocation,
+    SecretKey
+};
 use FediE2EE\PKD\Crypto\Exceptions\{
+    BundleException,
     CryptoException,
-    HttpSignatureException,
+    InputException,
     JsonException,
     NetworkException,
     NotImplementedException
 };
-use FediE2EE\PKD\Extensions\Registry;
 use FediE2EE\PKD\Features\{
     FetchTrait,
     ProtocolTrait,
     VerifyTrait
 };
 use GuzzleHttp\Exception\GuzzleException;
+use JsonException as BaseJsonException;
+use Psr\Http\Message\ResponseInterface;
 use SodiumException;
-use function is_null;
+use function is_null, rtrim, time;
 
 /**
  * This class should be used by end users, not fediverse instance software.
@@ -60,87 +71,164 @@ final class EndUserClient extends AbstractClient
     /**
      * @api
      *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
-     * @throws HttpSignatureException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
-     * @throws GuzzleException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function addKey(PublicKey $newPublicKey, ?string $actor = null): string
     {
-        return $this->encryptBundle(
-            $this->createAddKey($newPublicKey, $this->flattenActor($actor))
-        );
+        $actor = $this->canonicalize($this->flattenActor($actor));
+        return $this->encryptBundle($this->createAddKey($newPublicKey, $actor), $actor);
     }
 
     /**
      * @api
      *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
      * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
+     * @throws JsonException
+     * @throws NetworkException
+     * @throws NotImplementedException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function addAuxData(string $data, string $type, ?string $actor = null): string
     {
-        return $this->encryptBundle(
-            $this->createAddAuxData($this->flattenActor($actor), $type, $data)
-        );
+        $actor = $this->canonicalize($this->flattenActor($actor));
+        return $this->encryptBundle($this->createAddAuxData($actor, $type, $data), $actor);
     }
 
     /**
      * @api
+     *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
-     * @throws HttpSignatureException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
-     * @throws GuzzleException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function revokeKey(PublicKey $publicKeyToRevoke, ?string $actor = null): string
     {
-        return $this->encryptBundle(
-            $this->createRevokeKey($publicKeyToRevoke, $this->flattenActor($actor))
+        $actor = $this->canonicalize($this->flattenActor($actor));
+        return $this->encryptBundle($this->createRevokeKey($publicKeyToRevoke, $actor), $actor);
+    }
+
+    /**
+     * @api
+     *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CryptoException
+     */
+    public function revokeKeyThirdParty(string $revocationToken): string
+    {
+        (new Revocation())->verifiedIdentity($revocationToken);
+        return CanonicalJson::encode(
+            [
+                'action' => 'RevokeKeyThirdParty',
+                'revocation-token' => $revocationToken
+            ]
         );
     }
 
     /**
-     * @api
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NotImplementedException
      * @throws GuzzleException
      * @throws SodiumException
+     * @throws UnknownState
      */
-    public function revokeKeyThirdParty(string $revocationToken): string
+    public function submitRevocation(string $revocationToken): ResponseInterface
     {
-        return $this->createRevokeKeyThirdParty($revocationToken)->toString();
+        (new Revocation())->verifiedIdentity($revocationToken);
+        $this->ensureHttpClientConfigured();
+        $response = $this->httpClient->post(
+            rtrim(Wire::https($this->url), '/') . '/api/revoke',
+            [
+                'allow_redirects' => false,
+                'http_errors' => false,
+                'decode_content' => false,
+                'headers' => [
+                    'Accept' => 'application/json',
+                    'Accept-Encoding' => 'identity'
+                ],
+                'stream' => true,
+                'json' => [
+                    '!pkd-context' => 'fedi-e2ee:v1/api/revoke',
+                    'current-time' => (string) time(),
+                    'revocation-token' => $revocationToken,
+                ],
+            ]
+        );
+        $response = $this->authenticatedResponse($response);
+        if ($response->getStatusCode() === 200) {
+            $message = $this->parseDirectoryObject($response);
+            if (Wire::field($message, '!pkd-context') !== 'fedi-e2ee:v1/api/revoke') {
+                throw new ClientException('Unexpected revocation context');
+            }
+            Wire::timestamp($message, 'time');
+            return $response;
+        }
+        if ($response->getStatusCode() !== 204) {
+            throw new ClientException('Unexpected revocation response status');
+        }
+        if ((string) $response->getBody() !== '') {
+            throw new ClientException('Unexpected body in empty revocation response');
+        }
+        return $response;
     }
 
     /**
      * @api
+     *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
-     * @throws HttpSignatureException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
-     * @throws GuzzleException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function moveIdentity(string $newActor, ?string $oldActor = null): string
     {
+        $newActor = $this->canonicalize($newActor);
         return $this->encryptBundle(
-            $this->createMoveIdentity($this->flattenActor($oldActor), $newActor)
+            $this->createMoveIdentity(
+                $this->flattenActor($oldActor),
+                $newActor
+            ),
+            $newActor
         );
     }
 
@@ -157,26 +245,48 @@ final class EndUserClient extends AbstractClient
 
     /**
      * @api
+     *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
+     * @throws CryptoException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
      * @throws JsonException
+     * @throws NetworkException
+     * @throws NotImplementedException
+     * @throws SodiumException
+     * @throws UnknownState
      */
     public function fireproof(?string $actor = null): string
     {
-        return $this->encryptBundle(
-            $this->createFireproof($this->flattenActor($actor))
-        );
+        $actor = $this->canonicalize($this->flattenActor($actor));
+        return $this->encryptBundle($this->createFireproof($actor), $actor);
     }
 
     /**
      * @api
+     *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
+     * @throws CryptoException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
      * @throws JsonException
+     * @throws NetworkException
+     * @throws NotImplementedException
+     * @throws SodiumException
+     * @throws UnknownState
      */
     public function undoFireproof(?string $actor = null): string
     {
-        return $this->encryptBundle(
-            $this->createUndoFireproof($this->flattenActor($actor))
-        );
+        $actor = $this->canonicalize($this->flattenActor($actor));
+        return $this->encryptBundle($this->createUndoFireproof($actor), $actor);
     }
 
     /**
@@ -185,14 +295,20 @@ final class EndUserClient extends AbstractClient
      * At least one of $data or $auxDataId must be provided.
      *
      * @api
+     *
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
-     * @throws HttpSignatureException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
-     * @throws GuzzleException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function revokeAuxData(
         string $type,
@@ -200,9 +316,8 @@ final class EndUserClient extends AbstractClient
         ?string $auxDataId = null,
         ?string $actor = null
     ): string {
-        return $this->encryptBundle(
-            $this->createRevokeAuxData($this->flattenActor($actor), $type, $data, $auxDataId)
-        );
+        $actor = $this->canonicalize($this->flattenActor($actor));
+        return $this->encryptBundle($this->createRevokeAuxData($actor, $type, $data, $auxDataId), $actor);
     }
 
     /**

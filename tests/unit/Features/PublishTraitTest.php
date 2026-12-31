@@ -2,76 +2,126 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Tests\Features;
 
-use ErrorException;
-use FediE2EE\PKD\Crypto\Exceptions\HttpSignatureException;
-use FediE2EE\PKD\Crypto\Exceptions\JsonException;
-use FediE2EE\PKD\Crypto\Exceptions\NotImplementedException;
-use FediE2EE\PKD\Crypto\Protocol\Bundle;
-use FediE2EE\PKD\Crypto\PublicKey;
-use FediE2EE\PKD\Crypto\SecretKey;
-use FediE2EE\PKD\Exceptions\ClientException;
-use FediE2EE\PKD\Features\PublishTrait;
-use FediE2EE\PKD\Tests\TestHelper;
-use FediE2EE\PKD\Values\ServerHPKE;
-use GuzzleHttp\Exception\GuzzleException;
-use GuzzleHttp\Psr7\Response;
-use GuzzleHttp\Client as HttpClient;
-use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\HandlerStack;
+use FediE2EE\PKD\{
+    EndUserClient,
+    Exceptions\ClientException,
+    Features\ProtocolTrait,
+    InstanceClient,
+    Values\ServerHPKE,
+    Verification\Wire
+};
+use FediE2EE\PKD\Crypto\{
+    HttpSignature,
+    PublicKey,
+    Revocation,
+    SecretKey
+};
+use FediE2EE\PKD\Crypto\Protocol\{
+    Bundle,
+    HPKEAdapter,
+    ProtocolPayload
+};
+use FediE2EE\PKD\Tests\{
+    Directory,
+    TestHelper
+};
+use GuzzleHttp\{
+    Client as HttpClient,
+    Handler\MockHandler,
+    HandlerStack,
+    Middleware,
+    Psr7\Response
+};
 use ParagonIE\ConstantTime\Base64UrlSafe;
-use ParagonIE\HPKE\AEAD\ChaCha20Poly1305;
-use ParagonIE\HPKE\Hash;
-use ParagonIE\HPKE\HPKE;
-use ParagonIE\HPKE\HPKEException;
-use ParagonIE\HPKE\KDF\HKDF;
-use ParagonIE\HPKE\KEM\DHKEM\Curve;
-use ParagonIE\HPKE\KEM\DHKEM\EncapsKey;
-use ParagonIE\HPKE\KEM\DiffieHellmanKEM;
-use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
-use PHPUnit\Framework\Attributes\CoversNothing;
-use PHPUnit\Framework\Attributes\Group;
-use PHPUnit\Framework\MockObject\Exception;
+use ParagonIE\HPKE\{
+    Factory,
+    KEM\PQKEM\DecapsKey
+};
+use PHPUnit\Framework\Attributes\{
+    CoversClass,
+    Group
+};
 use PHPUnit\Framework\TestCase;
-use Psr\Http\Client\ClientExceptionInterface;
-use ReflectionException;
-use ReflectionMethod;
-use SodiumException;
 use Throwable;
+use function array_map,
+    end,
+    hash_hmac,
+    json_decode,
+    json_encode,
+    random_bytes,
+    sodium_crypto_box_keypair,
+    sodium_crypto_box_publickey,
+    strtolower,
+    time;
 
-#[CoversNothing]
+#[CoversClass(EndUserClient::class)]
+#[CoversClass(InstanceClient::class)]
+#[CoversClass(ServerHPKE::class)]
 #[Group('unit')]
 class PublishTraitTest extends TestCase
 {
-    use PublishTrait;
+    use ProtocolTrait;
 
     private PublicKey $pk;
-    private SecretKey $sk;
-    private string $url = 'http://pkd.test';
+    private ?SecretKey $sk;
+    private string $url = Directory::LOG;
+    private SecretKey $http;
+    private ServerHPKE $recipient;
+    private DecapsKey $secret;
+    private array $requests = [];
 
     /**
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     protected function setUp(): void
     {
+        $this->http = SecretKey::generate('ed25519');
         $this->sk = SecretKey::generate();
-        $this->pk = $this->sk->getPublicKey();
+        $this->pk = $this->http->getPublicKey();
         $this->httpClient = null;
         $this->serverHPKE = null;
         $this->serverActorInbox = null;
         $this->recentMerkleRoot = null;
+
+        $suite = Factory::xwing_hkdf_sha256_chacha20poly1305();
+        [$this->secret, $public] = $suite->kem->generateKeys();
+        $this->recipient = new ServerHPKE($suite, $public);
     }
 
+    /**
+     * @throws Throwable
+     */
     private function createMockClient(array $responses): HttpClient
     {
         $mock = new MockHandler($responses);
         $handlerStack = HandlerStack::create($mock);
+        $handlerStack->push(Middleware::history($this->requests));
         return new HttpClient(['handler' => $handlerStack]);
     }
 
     /**
-     * @throws ClientException
-     * @throws SodiumException
+     * @throws Throwable
+     */
+    private function advertisement(array $overrides = []): Response
+    {
+        return TestHelper::createSignedJsonResponse($this->http, $overrides + [
+            'current-time' => (string) time(),
+            'hpke-ciphersuite' => ServerHPKE::SUITE,
+            'hpke-key-id' => $this->recipient->keyId,
+            'hpke-public-key' => Base64UrlSafe::encodeUnpadded($this->recipient->encapsKey->bytes),
+        ], 'fedi-e2ee:v1/api/server-public-key');
+    }
+
+    /**
+     * @throws Throwable
+     */
+    private function open(string $ciphertext): string
+    {
+        return HPKEAdapter::default()->open($this->secret, $this->recipient->encapsKey, $ciphertext);
+    }
+
+    /**
+     * @throws Throwable
      */
     public function testGetInternalHpkeWithX25519Sha256ChachaPoly(): void
     {
@@ -79,16 +129,13 @@ class PublishTraitTest extends TestCase
         $publicKey = sodium_crypto_box_publickey($keyPair);
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
-        $result = $this->getInternalHpke('X25519_sha256_ChaChaPoly', $pk);
-
-        $this->assertInstanceOf(ServerHPKE::class, $result);
-        $this->assertInstanceOf(HPKE::class, $result->ciphersuite);
-        $this->assertInstanceOf(EncapsKey::class, $result->encapsKey);
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Unsupported HPKE suite');
+        $this->getInternalHpke('X25519_sha256_ChaChaPoly', $pk);
     }
 
     /**
-     * @throws ClientException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testGetInternalHpkeWithX25519Sha256Aes128GCM(): void
     {
@@ -96,14 +143,13 @@ class PublishTraitTest extends TestCase
         $publicKey = sodium_crypto_box_publickey($keyPair);
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
-        $result = $this->getInternalHpke('X25519_sha256_Aes128GCM', $pk);
-
-        $this->assertInstanceOf(ServerHPKE::class, $result);
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Unsupported HPKE suite');
+        $this->getInternalHpke('X25519_sha256_Aes128GCM', $pk);
     }
 
     /**
-     * @throws ClientException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testGetInternalHpkeWithX25519Sha256Aes256GCM(): void
     {
@@ -111,14 +157,13 @@ class PublishTraitTest extends TestCase
         $publicKey = sodium_crypto_box_publickey($keyPair);
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
-        $result = $this->getInternalHpke('X25519_sha256_Aes256GCM', $pk);
-
-        $this->assertInstanceOf(ServerHPKE::class, $result);
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Unsupported HPKE suite');
+        $this->getInternalHpke('X25519_sha256_Aes256GCM', $pk);
     }
 
     /**
-     * @throws ClientException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testGetInternalHpkeThrowsOnInvalidCurve(): void
     {
@@ -127,13 +172,13 @@ class PublishTraitTest extends TestCase
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid curve: ed25519');
+        $this->expectExceptionMessage('Unsupported HPKE suite');
         $this->getInternalHpke('Ed25519_SHA256_ChaChaPoly', $pk);
     }
 
+
     /**
-     * @throws ClientException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testGetInternalHpkeThrowsOnInvalidAEAD(): void
     {
@@ -142,100 +187,84 @@ class PublishTraitTest extends TestCase
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid AEAD: InvalidAEAD');
+        $this->expectExceptionMessage('Unsupported HPKE suite');
         $this->getInternalHpke('X25519_SHA256_InvalidAEAD', $pk);
     }
 
+    /**
+     * @throws Throwable
+     */
     public function testWithRecentMerkleRoot(): void
     {
-        $validRoot = 'pkd-mr-v1:abc123';
+        $validRoot = Wire::EMPTY;
         $result = $this->withRecentMerkleRoot($validRoot);
 
         $this->assertSame($this, $result);
         $this->assertSame($validRoot, $this->recentMerkleRoot);
     }
 
+    /**
+     * @throws Throwable
+     */
     public function testWithRecentMerkleRootNull(): void
     {
-        $this->recentMerkleRoot = 'pkd-mr-v1:existing';
+        $this->recentMerkleRoot = Wire::FIRST;
         $result = $this->withRecentMerkleRoot(null);
 
         $this->assertSame($this, $result);
         $this->assertNull($this->recentMerkleRoot);
     }
 
+    /**
+     * @throws Throwable
+     */
     public function testWithRecentMerkleRootRejectsInvalidFormat(): void
     {
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage("Invalid Merkle root format: must start with 'pkd-mr-v1:'");
+        $this->expectExceptionMessage('Invalid Merkle root format');
 
         $this->withRecentMerkleRoot('invalid-format');
     }
 
+    /**
+     * @throws Throwable
+     */
     public function testWithServerActorInbox(): void
     {
-        $result = $this->withServerActorInbox('https://example.com/inbox');
+        $result = $this->withServerActorInbox('https://pkd.test/inbox');
 
         $this->assertSame($this, $result);
-        $this->assertSame('https://example.com/inbox', $this->serverActorInbox);
+        $this->assertSame('https://pkd.test/inbox', $this->serverActorInbox);
     }
 
-    /**
-     * @throws HPKEException
-     * @throws SodiumException
-     */
     public function testWithServerHPKE(): void
     {
-        $kdf = new HKDF(Hash::Sha256);
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        $hpke = new HPKE($kem, $kdf, new ChaCha20Poly1305());
-        $keyPair = sodium_crypto_box_keypair();
-        $publicKey = sodium_crypto_box_publickey($keyPair);
-        $encapsKey = new EncapsKey(Curve::X25519, $publicKey);
-        $serverHpke = new ServerHPKE($hpke, $encapsKey);
-
-        $result = $this->withServerHPKE($serverHpke);
+        $result = $this->withServerHPKE($this->recipient);
 
         $this->assertSame($this, $result);
-        $this->assertSame($serverHpke, $this->serverHPKE);
+        $this->assertSame($this->recipient, $this->serverHPKE);
     }
 
     /**
-     * @throws ClientException
-     * @throws Exception
-     * @throws JsonException
+     * @throws Throwable
      */
-    #[AllowMockObjectsWithoutExpectations]
     public function testEncryptBundleThrowsWhenHpkeNotSet(): void
     {
-        $this->serverHPKE = null;
-
-        // Create a mock bundle
-        $bundle = $this->createMock(Bundle::class);
+        $this->withRecentMerkleRoot(Wire::EMPTY);
+        $this->httpClient = $this->createMockClient([$this->advertisement(['hpke-public-key' => null])]);
+        $bundle = $this->createAddKey($this->sk->getPublicKey(), Directory::ALICE);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('HPKE config is not defined');
-        $this->encryptBundle($bundle);
+        $this->expectExceptionMessage('Missing or invalid hpke-public-key');
+        $this->encryptBundle($bundle, Directory::ALICE);
     }
 
-    /**
-     * @throws ReflectionException
-     */
     public function testAssertSecretKeySetThrowsWhenNotSet(): void
     {
-        // Create a test object with sk set to a non-SecretKey value
-        $testObj = new class() {
-            use PublishTrait;
-            public ?PublicKey $pk = null;
-            /** @var mixed Intentionally not a SecretKey to test the validation */
-            protected mixed $sk = null;
-        };
-
-        $method = new ReflectionMethod($testObj, 'assertSecretKeySet');
-
+        $this->sk = null;
         $this->expectException(ClientException::class);
         $this->expectExceptionMessage('The secret key must be set');
-        $method->invoke($testObj);
+        $this->assertSecretKeySet();
     }
 
     public function testGetHandlerReturnsSameInstance(): void
@@ -247,11 +276,7 @@ class PublishTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchServerInfoThrowsWhenHttpClientNull(): void
     {
@@ -263,158 +288,110 @@ class PublishTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
+     */
+    private function checkpoint(InstanceClient $client): string
+    {
+        return $client->checkpoint(
+            $this->sk->getPublicKey(),
+            'https://peer.test',
+            Wire::EMPTY,
+            Directory::LOG,
+            Wire::EMPTY
+        );
+    }
+
+    /**
+     * @throws Throwable
      */
     public function testFetchServerInfoThrowsWhenActorMissing(): void
     {
         $infoResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
-            ['public-key' => $this->pk->toString()],
+            $this->http,
+            ['current-time' => (string) time()],
             'fedi-e2ee:v1/api/info'
         );
-
-        $this->httpClient = $this->createMockClient([$infoResponse]);
+        $client = new InstanceClient($this->url, $this->pk, sk: $this->sk);
+        $client->setHttpClient($this->createMockClient([$infoResponse]));
+        $checkpoint = $this->checkpoint($client);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('The server actor does not exist');
-        $this->fetchServerInfo();
+        $this->expectExceptionMessage('Missing or invalid actor');
+        $client->publish($checkpoint, $this->http);
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
-    public function testFetchServerInfoThrowsWhenPublicKeyMissing(): void
+    public function testFetchServerInfoThrowsWhenPublicKeyIdMissing(): void
     {
-        $infoResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
-            ['actor' => 'https://pkd.test/actor'],
-            'fedi-e2ee:v1/api/info'
+        $response = TestHelper::createSignedJsonResponse(
+            $this->http,
+            [
+                'current-time' => (string) time(),
+                'hpke-ciphersuite' => ServerHPKE::SUITE,
+                'hpke-public-key' => Base64UrlSafe::encodeUnpadded($this->recipient->encapsKey->bytes),
+            ],
+            'fedi-e2ee:v1/api/server-public-key'
         );
-
-        $this->httpClient = $this->createMockClient([$infoResponse]);
+        $this->httpClient = $this->createMockClient([$response]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('The server public key does not exist');
+        $this->expectExceptionMessage('Missing or invalid hpke-key-id');
         $this->fetchServerInfo();
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchServerInfoThrowsWhenPublicKeyMismatch(): void
     {
-        $differentKey = SecretKey::generate();
-        $infoResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
-            [
-                'actor' => 'https://pkd.test/actor',
-                'public-key' => $differentKey->getPublicKey()->toString(),
-            ],
-            'fedi-e2ee:v1/api/info'
-        );
-
-        $this->httpClient = $this->createMockClient([$infoResponse]);
+        $this->pk = SecretKey::generate('ed25519')->getPublicKey();
+        $this->httpClient = $this->createMockClient([$this->advertisement()]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('The server public key does not match');
+        $this->expectExceptionMessage('Invalid HTTP Signature from server');
         $this->fetchServerInfo();
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchServerInfoThrowsWhenHpkeKeyMissing(): void
     {
-        $actorUrl = 'https://pkd.test/actor';
-
-        $infoResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
-            [
-                'actor' => $actorUrl,
-                'public-key' => $this->pk->toString(),
-            ],
-            'fedi-e2ee:v1/api/info'
-        );
-
-        // Actor document (canonicalize returns URL as-is, no WebFinger)
-        $actorResponse = new Response(200, [
-            'Content-Type' => 'application/activity+json',
-        ], json_encode([
-            'id' => $actorUrl,
-            'type' => 'Application',
-            'inbox' => 'https://pkd.test/inbox',
-        ]));
-
         // HPKE response missing hpke-public-key
         $hpkeResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
-            [],
+            $this->http,
+            [
+                'current-time' => (string) time(),
+                'hpke-ciphersuite' => ServerHPKE::SUITE,
+                'hpke-key-id' => $this->recipient->keyId,
+            ],
             'fedi-e2ee:v1/api/server-public-key'
         );
 
         $this->httpClient = $this->createMockClient([
-            $infoResponse,
-            $actorResponse,
             $hpkeResponse,
         ]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('The server public key does not exist');
+        $this->expectExceptionMessage('Missing or invalid hpke-public-key');
         $this->fetchServerInfo();
     }
 
     /**
-    /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchServerInfoThrowsWhenCiphersuiteNotString(): void
     {
-        $actorUrl = 'https://pkd.test/actor';
-        $hpkeKeyPair = sodium_crypto_box_keypair();
-        $hpkePk = sodium_crypto_box_publickey($hpkeKeyPair);
-
-        $infoResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
-            [
-                'actor' => $actorUrl,
-                'public-key' => $this->pk->toString(),
-            ],
-            'fedi-e2ee:v1/api/info'
-        );
-
-        // Actor document (canonicalize returns URL as-is, no WebFinger)
-        $actorResponse = new Response(200, [
-            'Content-Type' => 'application/activity+json',
-        ], json_encode([
-            'id' => $actorUrl,
-            'type' => 'Application',
-            'inbox' => 'https://pkd.test/inbox',
-        ]));
+        $hpkePk = $this->recipient->encapsKey->bytes;
 
         // Ciphersuite as array instead of string
         $hpkeResponse = TestHelper::createSignedJsonResponse(
-            $this->sk,
+            $this->http,
             [
+                'current-time' => (string) time(),
+                'hpke-key-id' => $this->recipient->keyId,
                 'hpke-public-key' => Base64UrlSafe::encodeUnpadded($hpkePk),
                 'hpke-ciphersuite' => ['not', 'a', 'string'],
             ],
@@ -422,50 +399,31 @@ class PublishTraitTest extends TestCase
         );
 
         $this->httpClient = $this->createMockClient([
-            $infoResponse,
-            $actorResponse,
             $hpkeResponse,
         ]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid ciphersuite format');
+        $this->expectExceptionMessage('Missing or invalid hpke-ciphersuite');
         $this->fetchServerInfo();
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HPKEException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
-    public function testFetchServerInfoSkipsRefetchWhenAlreadySet(): void
+    public function testFetchServerInfoRechecksPinnedKeyAndKeepsInbox(): void
     {
-        // Pre-set both values
-        $this->serverActorInbox = 'https://pkd.test/inbox';
+        $this->withServerActorInbox('https://pkd.test/inbox');
+        $this->withServerHPKE($this->recipient);
+        $this->httpClient = $this->createMockClient([$this->advertisement(), $this->advertisement()]);
 
-        $kdf = new HKDF(Hash::Sha256);
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        $hpke = new HPKE($kem, $kdf, new ChaCha20Poly1305());
-        $keyPair = sodium_crypto_box_keypair();
-        $publicKey = sodium_crypto_box_publickey($keyPair);
-        $encapsKey = new EncapsKey(Curve::X25519, $publicKey);
-        $this->serverHPKE = new ServerHPKE($hpke, $encapsKey);
-
-        // Empty mock — no requests should be made
-        $this->httpClient = $this->createMockClient([]);
-
-        // Should not throw — both values are already set
-        $this->fetchServerInfo();
-
+        $this->assertSame($this->recipient->keyId, $this->fetchServerInfo()->keyId);
+        $this->assertSame($this->recipient->keyId, $this->fetchServerInfo()->keyId);
+        $this->assertCount(2, $this->requests);
         $this->assertSame('https://pkd.test/inbox', $this->serverActorInbox);
     }
 
     /**
-     * @throws ClientException
-     * @throws ErrorException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testGetInternalHpkeThrowsOnTooFewParts(): void
     {
@@ -473,116 +431,64 @@ class PublishTraitTest extends TestCase
         $publicKey = sodium_crypto_box_publickey($keyPair);
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
-        set_error_handler(static function (int $errno, string $errstr): never {
-            throw new ErrorException($errstr, 0, $errno);
-        });
-        try {
-            $this->expectException(Throwable::class);
-            $this->getInternalHpke('X25519_sha256', $pk);
-        } finally {
-            restore_error_handler();
-        }
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Unsupported HPKE suite');
+        $this->getInternalHpke('X25519_sha256', $pk);
     }
 
     /**
-     * @throws ClientException
-     * @throws ClientExceptionInterface
-     * @throws Exception
-     * @throws HPKEException
-     * @throws JsonException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
-    #[AllowMockObjectsWithoutExpectations]
     public function testPublishBundleSendsPlaintextForBurnDown(): void
     {
-        $kdf = new HKDF(Hash::Sha256);
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        $hpke = new HPKE($kem, $kdf, new ChaCha20Poly1305());
-        $keyPair = sodium_crypto_box_keypair();
-        $publicKey = sodium_crypto_box_publickey($keyPair);
-        $encapsKey = new EncapsKey(Curve::X25519, $publicKey);
-        $this->serverHPKE = new ServerHPKE($hpke, $encapsKey);
-        $this->serverActorInbox = 'https://pkd.test/inbox';
+        $client = new InstanceClient($this->url, $this->pk, sk: $this->sk);
+        $client->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([new Response()]));
+        $reset = $client->burnDown(Directory::BOB, Directory::ALICE);
+        $response = $client->publish($reset, $this->http);
 
-        $publishResponse = new Response(200, [], '{"ok":true}');
-        $this->httpClient = $this->createMockClient([$publishResponse]);
-
-        $bundle = $this->createMock(Bundle::class);
-        $bundle->method('getAction')->willReturn('BurnDown');
-        $bundle->method('toJson')->willReturn('{"action":"BurnDown"}');
-
-        $response = $this->publishBundle($this->sk, $bundle);
         $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame($reset, (string) $this->requests[0]['request']->getBody());
+        $this->assertSame('fedi-e2ee:v1-plaintext-message', json_decode($reset, true)['!pkd-context']);
     }
 
     /**
-     * @throws ClientException
-     * @throws ClientExceptionInterface
-     * @throws Exception
-     * @throws HPKEException
-     * @throws JsonException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
-    #[AllowMockObjectsWithoutExpectations]
     public function testPublishBundleSendsPlaintextForCheckpoint(): void
     {
-        $kdf = new HKDF(Hash::Sha256);
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        $hpke = new HPKE($kem, $kdf, new ChaCha20Poly1305());
-        $keyPair = sodium_crypto_box_keypair();
-        $publicKey = sodium_crypto_box_publickey($keyPair);
-        $encapsKey = new EncapsKey(Curve::X25519, $publicKey);
-        $this->serverHPKE = new ServerHPKE($hpke, $encapsKey);
-        $this->serverActorInbox = 'https://pkd.test/inbox';
+        $client = new InstanceClient($this->url, $this->pk, sk: $this->sk);
+        $client->withServerActorInbox($this->url . '/inbox', $this->url . '/actor');
+        $client->setHttpClient($this->createMockClient([new Response()]));
+        $checkpoint = $this->checkpoint($client);
+        $response = $client->publish($checkpoint, $this->http);
 
-        $publishResponse = new Response(200, [], '{"ok":true}');
-        $this->httpClient = $this->createMockClient([$publishResponse]);
-
-        $bundle = $this->createMock(Bundle::class);
-        $bundle->method('getAction')->willReturn('Checkpoint');
-        $bundle->method('toJson')->willReturn('{"action":"Checkpoint"}');
-
-        $response = $this->publishBundle($this->sk, $bundle);
         $this->assertSame(200, $response->getStatusCode());
+        $body = json_decode((string) $this->requests[0]['request']->getBody(), true);
+        $this->assertSame($checkpoint, $body['object']['content']);
+        $this->assertSame('fedi-e2ee:v1-plaintext-message', json_decode($checkpoint, true)['!pkd-context']);
     }
 
     /**
-     * @throws ClientException
-     * @throws ClientExceptionInterface
-     * @throws Exception
-     * @throws HPKEException
-     * @throws JsonException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
-    #[AllowMockObjectsWithoutExpectations]
     public function testPublishBundleEncryptsForAddKey(): void
     {
-        $kdf = new HKDF(Hash::Sha256);
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        $hpke = new HPKE($kem, $kdf, new ChaCha20Poly1305());
-        $keyPair = sodium_crypto_box_keypair();
-        $publicKey = sodium_crypto_box_publickey($keyPair);
-        $encapsKey = new EncapsKey(Curve::X25519, $publicKey);
-        $this->serverHPKE = new ServerHPKE($hpke, $encapsKey);
-        $this->serverActorInbox = 'https://pkd.test/inbox';
+        $user = new EndUserClient($this->url, $this->pk, sk: $this->sk);
+        $user->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([$this->advertisement()]));
+        $wrapper = $user->addKey($this->sk->getPublicKey(), Directory::ALICE);
+        $client = new InstanceClient($this->url, $this->pk);
+        $client->withServerActorInbox($this->url . '/inbox', $this->url . '/actor');
+        $client->setHttpClient($this->createMockClient([$this->advertisement(), new Response()]));
+        $response = $client->publish($wrapper, $this->http);
 
-        $publishResponse = new Response(200, [], '{"ok":true}');
-        $this->httpClient = $this->createMockClient([$publishResponse]);
-
-        $bundle = $this->createMock(Bundle::class);
-        $bundle->method('getAction')->willReturn('AddKey');
-        $bundle->method('toJson')->willReturn('{"action":"AddKey"}');
-
-        $response = $this->publishBundle($this->sk, $bundle);
         $this->assertSame(200, $response->getStatusCode());
+        $body = json_decode((string) $this->requests[2]['request']->getBody(), true);
+        $message = json_decode($body['object']['content'], true);
+        $this->assertSame('AddKey', Bundle::fromJson($this->open($message['encrypted-message']))->getAction());
     }
 
     /**
-     * @throws ClientException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testGetInternalHpkeWithCurve25519Alias(): void
     {
@@ -591,15 +497,13 @@ class PublishTraitTest extends TestCase
         $pk = Base64UrlSafe::encodeUnpadded($publicKey);
 
         // Curve25519 is an alias for X25519
-        $result = $this->getInternalHpke('Curve25519_sha256_ChaChaPoly', $pk);
-        $this->assertInstanceOf(ServerHPKE::class, $result);
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Unsupported HPKE suite');
+        $this->getInternalHpke('Curve25519_sha256_ChaChaPoly', $pk);
     }
 
     /**
-     * @throws ClientException
-     * @throws ClientExceptionInterface
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testPublishStringThrowsWhenHttpClientNull(): void
     {
@@ -611,18 +515,217 @@ class PublishTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws ClientExceptionInterface
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testPublishStringThrowsWhenServerActorInboxNull(): void
     {
-        $this->httpClient = $this->createMockClient([]);
-        $this->serverActorInbox = null;
+        $info = TestHelper::createSignedJsonResponse(
+            $this->http,
+            ['actor' => $this->url . '/actor', 'current-time' => (string) time()],
+            'fedi-e2ee:v1/api/info'
+        );
+        $client = new InstanceClient($this->url, $this->pk, sk: $this->sk);
+        $client->setHttpClient($this->createMockClient([$info, new Response(200, [], '{}')]));
+        $checkpoint = $this->checkpoint($client);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('The actor inbox URL is not set');
-        $this->publishString($this->sk, '{"test":true}');
+        $this->expectExceptionMessage('JSON response did not contain inbox field');
+        $client->publish($checkpoint, $this->http);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testAuthenticatedClassicalOnlyAndWrongBindingNeverSend(): void
+    {
+        $classical = random_bytes(32);
+        $advertisements = [
+            $this->advertisement([
+                'hpke-ciphersuite' => 'X25519, HKDF-SHA256, ChaCha20Poly1305',
+                'hpke-public-key' => Base64UrlSafe::encodeUnpadded($classical),
+                'hpke-key-id' => Base64UrlSafe::encodeUnpadded(
+                    hash_hmac('sha256', HPKEAdapter::KEY_ID_DOMAIN, $classical, true)
+                ),
+            ]),
+            $this->advertisement(['hpke-key-id' => Base64UrlSafe::encodeUnpadded(random_bytes(32))]),
+            $this->advertisement(['hpke-public-key' => Base64UrlSafe::encodeUnpadded(random_bytes(32))]),
+            $this->advertisement(['hpke-ciphersuite' => 123]),
+            $this->advertisement()->withoutHeader('Signature'),
+            $this->advertisement()->withStatus(302)->withHeader('Location', 'https://elsewhere.test/'),
+        ];
+        foreach ($advertisements as $response) {
+            $this->requests = [];
+            $client = new EndUserClient(Directory::LOG, $this->http->getPublicKey(), sk: $this->sk);
+            $client->withRecentMerkleRoot(Wire::EMPTY);
+            $client->setHttpClient($this->createMockClient([$response, $this->advertisement()]));
+            try {
+                $client->fireproof(Directory::ALICE);
+                $this->fail('Unsafe recipient accepted');
+            } catch (ClientException) {
+                $this->assertCount(1, $this->requests);
+                $request = $this->requests[0]['request'];
+                $this->assertSame('GET', $request->getMethod());
+                $this->assertSame(Directory::LOG . '/api/server-public-key', (string) $request->getUri());
+            }
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testMandatorySuiteWrapperAndSignedActivityPubPublication(): void
+    {
+        $head = TestHelper::createSignedJsonResponse($this->http, [
+            'tree-size' => '0', 'merkle-root' => Wire::EMPTY, 'created' => '0', 'current-time' => (string) time(),
+        ], 'fedi-e2ee:v1/api/history');
+        $client = new EndUserClient(Directory::LOG, $this->http->getPublicKey(), sk: $this->sk);
+        $client->setHttpClient($this->createMockClient([$head, $this->advertisement()]));
+        $json = $client->addKey($this->sk->getPublicKey(), Directory::ALICE);
+        $outer = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('fedi-e2ee:v1-encrypted-message', $outer['!pkd-context']);
+        $this->assertSame(Directory::ALICE, $outer['actor']);
+        $this->assertSame(ServerHPKE::SUITE, $outer['hpke-ciphersuite']);
+        $this->assertSame($this->recipient->keyId, $outer['hpke-key-id']);
+        $bundle = Bundle::fromJson($this->open($outer['encrypted-message']));
+        $this->assertSame(Wire::FIRST, $bundle->getRecentMerkleRoot());
+        $this->assertTrue($bundle->toSignedMessage()->verify($this->sk->getPublicKey()));
+
+        $relay = new InstanceClient(Directory::LOG, $this->http->getPublicKey());
+        $relay->withServerActorInbox(Directory::LOG . '/inbox', Directory::LOG . '/actor')
+            ->setHttpClient($this->createMockClient([$this->advertisement(), new Response(202)]));
+        $relay->publish($json, $this->http);
+        $post = $this->requests[3]['request'];
+        $this->assertTrue((new HttpSignature())->verifyBody($this->http->getPublicKey(), $post, ['@path', '@method']));
+        $this->assertSame($json, json_decode((string) $post->getBody(), true)['object']['content']);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testSignedDirectoryHandleAndInboxStayOnOrigin(): void
+    {
+        $client = new EndUserClient(Directory::LOG, $this->http->getPublicKey(), sk: $this->sk);
+        $client->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([$this->advertisement()]));
+        $json = $client->fireproof(Directory::ALICE);
+        $relay = new InstanceClient(Directory::LOG, $this->http->getPublicKey());
+        $info = TestHelper::createSignedJsonResponse($this->http, [
+            'actor' => 'directory@pkd.test', 'current-time' => (string) time(),
+        ], 'fedi-e2ee:v1/api/info');
+        $actor = Directory::LOG . '/actor';
+        $finger = new Response(200, [], json_encode(['links' => [[
+            'rel' => 'self', 'type' => 'application/activity+json', 'href' => $actor,
+        ]]]));
+        $inbox = Directory::LOG . '/inbox';
+        $relay->setHttpClient($this->createMockClient([
+            $this->advertisement(),
+            $info,
+            $finger,
+            new Response(200, [], json_encode(['inbox' => $inbox])),
+            new Response(202)
+        ]));
+        $relay->publish($json, $this->http);
+        $post = end($this->requests)['request'];
+        $this->assertSame($inbox, (string) $post->getUri());
+        $this->assertSame([$actor], json_decode((string) $post->getBody(), true)['to']);
+
+        $this->requests = [];
+        $relay->setHttpClient($this->createMockClient([
+            $this->advertisement(),
+            new Response(200, [], json_encode(['inbox' => 'https://other.test/inbox']))
+        ]));
+        try {
+            $relay->publish($json, $this->http);
+            $this->fail('Cross-origin inbox accepted');
+        } catch (ClientException $e) {
+            $this->assertStringContainsString('publication target', $e->getMessage());
+            $this->assertSame(['GET', 'GET'], array_map(fn ($r) => $r['request']->getMethod(), $this->requests));
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testClassicalAdvertisementStopsRelayBeforePost(): void
+    {
+        $client = new EndUserClient(Directory::LOG, $this->http->getPublicKey(), sk: $this->sk);
+        $client->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([$this->advertisement()]));
+        $json = $client->moveIdentity(Directory::BOB, Directory::ALICE);
+        $this->assertSame(Directory::BOB, json_decode($json, true)['actor']);
+        $relay = new InstanceClient(Directory::LOG, $this->http->getPublicKey());
+        $relay->setHttpClient($this->createMockClient([
+            $this->advertisement(['hpke-ciphersuite' => 'Curve25519_SHA256_ChachaPoly']),
+        ]));
+        try {
+            $relay->publish($json, $this->http);
+            $this->fail('Unexpected publication');
+        } catch (ClientException $e) {
+            $this->assertStringContainsString('Unsupported HPKE', $e->getMessage());
+            $this->assertSame(['GET', 'GET'], array_map(fn ($r) => $r['request']->getMethod(), $this->requests));
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testOperatorRequestsUseDedicatedRoutesAndSignatures(): void
+    {
+        $instance = new InstanceClient(Directory::LOG, $this->http->getPublicKey(), sk: $this->sk);
+        $instance->withRecentMerkleRoot(Wire::EMPTY)->setHttpClient($this->createMockClient([
+            new Response(),
+            $this->advertisement(),
+            new Response(),
+            $this->advertisement(),
+            new Response(),
+            new Response()
+        ]));
+        $reset = $instance->burnDown(Directory::BOB, Directory::ALICE, '12345678');
+        $instance->publish($reset, $this->http);
+        $this->assertSame('/api/burndown', $this->requests[0]['request']->getUri()->getPath());
+        $id = Base64UrlSafe::encodeUnpadded(random_bytes(32));
+        $secret = random_bytes(32);
+        foreach (['Enroll', 'Rotate', 'Disenroll'] as $action) {
+            $json = $instance->totp(
+                'TOTP-' . $action,
+                Directory::ALICE,
+                $id,
+                '12345678',
+                $secret,
+                '87654321',
+                '01234567'
+            );
+            $this->assertTrue(ProtocolPayload::verifyTotp($json, $this->sk->getPublicKey()));
+            $payload = json_decode($json, true);
+            if ($action !== 'Disenroll') {
+                $encrypted = $payload['enrollment']['totp-secret'] ?? $payload['rotation']['new-totp-secret'];
+                $this->assertSame($secret, $this->open($encrypted));
+            }
+            $instance->publish($json, $this->http);
+            $post = end($this->requests)['request'];
+            $this->assertSame('/api/totp/' . strtolower($action), $post->getUri()->getPath());
+            $this->assertTrue((new HttpSignature())->verifyBody($this->http->getPublicKey(), $post));
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testDirectRevocationDoesNotRequireAnActorOrSecret(): void
+    {
+        $client = new EndUserClient(Directory::LOG, $this->http->getPublicKey());
+        $response = TestHelper::createSignedJsonResponse(
+            $this->http,
+            ['time' => (string) time()],
+            'fedi-e2ee:v1/api/revoke'
+        );
+        $client->setHttpClient($this->createMockClient([$response]));
+        $token = (new Revocation())->revokeThirdParty($this->sk);
+        $client->submitRevocation($token);
+        $post = $this->requests[0]['request'];
+        $this->assertSame('/api/revoke', $post->getUri()->getPath());
+        $body = json_decode((string) $post->getBody(), true);
+        $this->assertSame($token, $body['revocation-token']);
+        $this->assertSame('fedi-e2ee:v1/api/revoke', $body['!pkd-context']);
+        $this->assertArrayNotHasKey('actor', $body);
+        $this->assertFalse($post->hasHeader('Signature'));
     }
 }

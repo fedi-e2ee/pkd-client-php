@@ -2,20 +2,24 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Features;
 
-use FediE2EE\PKD\Crypto\PublicKey;
-use FediE2EE\PKD\Exceptions\ClientException;
-use FediE2EE\PKD\Extensions\ExtensionException;
-use FediE2EE\PKD\Values\AuxData;
-use FediE2EE\PKD\Crypto\Exceptions\{
-    CryptoException,
-    HttpSignatureException,
-    JsonException,
-    NetworkException,
-    NotImplementedException};
+use FediE2EE\PKD\{
+    Crypto\Exceptions\InputException,
+    Crypto\Exceptions\JsonException,
+    Crypto\Exceptions\NetworkException,
+    Crypto\PublicKey,
+    Exceptions\ClientException,
+    Exceptions\UnknownState,
+    Extensions\ExtensionException,
+    Values\AuxData
+};
 use GuzzleHttp\Exception\GuzzleException;
+use FediE2EE\PKD\Verification\{
+    Head,
+    Wire
+};
 use ParagonIE\Certainty\Exception\CertaintyException;
 use SodiumException;
-use function is_array, is_null, is_string, urlencode;
+use function rawurlencode;
 
 /**
  *  Methods that clients will use for pulling messages from the Public key Directory
@@ -31,45 +35,29 @@ trait FetchTrait
      * For most use cases, prefer fetchPublicKeys() from VerifyTrait which
      * returns VerifiedPublicKey[] with inclusion proof verification.
      *
-     * @return PublicKey[]
+     * @return list<PublicKey>
      *
      * @throws CertaintyException
      * @throws ClientException
-     * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
-     * @throws NotImplementedException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function fetchUnverifiedPublicKeys(string $actor): array
     {
-        $this->ensureHttpClientConfigured();
         $canonical = $this->canonicalize($actor);
-        if (is_null($this->httpClient)) {
-            throw new ClientException('HTTP client not set.');
-        }
-        $response = $this->httpClient->get(
-            $this->url . '/api/actor/' . urlencode($canonical) . '/keys'
-        );
-        if ($response->getStatusCode() !== 200) {
-            throw new ClientException('Could not retrieve public keys.');
-        }
-        $this->verifyHttpSignature($response);
-        $body = $this->parseJsonResponse($response, 'fedi-e2ee:v1/api/actor/get-keys');
-        $this->assertKeysExist($body, ['actor-id', 'public-keys']);
-        if (!is_array($body['public-keys'])) {
-            throw new ClientException('Invalid public-keys format');
+        $body = $this->api('actor/' . rawurlencode($canonical) . '/keys', 'actor/get-keys');
+        if (Wire::field($body, 'actor-id') !== $canonical) {
+            throw new ClientException('Wrong Actor for lookup');
         }
         $publicKeys = [];
-        foreach ($body['public-keys'] as $row) {
-            if (!is_array($row) || !isset($row['public-key']) || !is_string($row['public-key'])) {
-                throw new ClientException('Invalid public key entry');
-            }
+        foreach (Wire::rows($body, 'public-keys') as $row) {
             // Create Public Key with metadata.
-            $pk = PublicKey::fromString($row['public-key']);
-            $meta = $row;
+            $pk = Wire::key(Wire::field($row, 'public-key'));
+            $meta = (array) $row;
             unset($meta['public-key']);
             $pk->setMetadata($meta);
             $publicKeys[] = $pk;
@@ -87,52 +75,35 @@ trait FetchTrait
      * @param string $actor
      * @param string $auxDataType
      * @return AuxData[]
+     *
+     * @throws CertaintyException
      * @throws ClientException
      * @throws ExtensionException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
-     * @throws NotImplementedException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function fetchUnverifiedAuxData(string $actor, string $auxDataType): array
     {
         $typeValidator = $this->registry->lookup($auxDataType);
-        $this->ensureHttpClientConfigured();
-        if (is_null($this->httpClient)) {
-            throw new ClientException('HTTP client not set.');
-        }
         $canonical = $this->canonicalize($actor);
 
         // Get the list of aux-data registered for this actor
-        $auxDataListResponse = $this->httpClient->get(
-            $this->url . '/api/actor/' . urlencode($canonical) . '/auxiliary'
-        );
-        if ($auxDataListResponse->getStatusCode() !== 200) {
-            throw new ClientException('Could not retrieve auxiliary data.');
+        $body = $this->api('actor/' . rawurlencode($canonical) . '/auxiliary', 'actor/aux-info');
+        if (Wire::field($body, 'actor-id') !== $canonical) {
+            throw new ClientException('Wrong Actor for lookup');
         }
-        $this->verifyHttpSignature($auxDataListResponse);
-        $body = $this->parseJsonResponse($auxDataListResponse, 'fedi-e2ee:v1/api/actor/aux-info');
-        $this->assertKeysExist($body, ['auxiliary']);
-        // Note: 'auxiliary' is an array of items, each with 'aux-id' and 'aux-type'
-        // The iteration below naturally handles missing keys by skipping incomplete entries
 
         // Grab the auxiliary data IDs
         $filter = $typeValidator->getAuxDataType();
         $auxIDs = [];
-        if (!is_array($body['auxiliary'])) {
-            throw new ClientException('Invalid auxiliary format');
-        }
-        foreach ($body['auxiliary'] as $aux) {
-            if (!is_array($aux) || !isset($aux['aux-id'], $aux['aux-type'])) {
-                continue; // Skip malformed entries
-            }
-            if (!is_string($aux['aux-id']) || !is_string($aux['aux-type'])) {
-                continue; // Skip malformed entries
-            }
-            if ($aux['aux-type'] === $filter) {
-                $auxIDs[] = $aux['aux-id'];
+        foreach (Wire::rows($body, 'auxiliary') as $aux) {
+            $auxID = Wire::field($aux, 'aux-id');
+            if (Wire::field($aux, 'aux-type') === $filter) {
+                $auxIDs[] = $auxID;
             }
         }
         if (empty($auxIDs)) {
@@ -143,32 +114,27 @@ trait FetchTrait
         $data = [];
         foreach ($auxIDs as $auxID) {
             $fetched = $this->fetchAuxDataInternal($canonical, $auxID);
-            if (is_null($fetched)) {
-                continue;
-            }
             if ($fetched->type !== $filter) {
-                continue;
+                throw new ClientException('Wrong auxiliary type');
             }
-            if ($typeValidator->isValid($fetched->data)) {
-                $data[] = $fetched;
-            }
+            $data[] = $fetched;
         }
         return $data;
     }
 
     /**
-     * @param string $actor
-     * @param string $auxDataTypeID
-     * @return ?AuxData
-     *
+     * @throws CertaintyException
      * @throws ClientException
+     * @throws ExtensionException
      * @throws GuzzleException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
+     * @throws SodiumException
+     * @throws UnknownState
      */
-    public function fetchAuxDataByID(string $actor, string $auxDataTypeID): ?AuxData
+    public function fetchUnverifiedAuxDataByID(string $actor, string $auxDataTypeID): AuxData
     {
-        $this->ensureHttpClientConfigured();
         $canonical = $this->canonicalize($actor);
         return $this->fetchAuxDataInternal($canonical, $auxDataTypeID);
     }
@@ -176,66 +142,53 @@ trait FetchTrait
     /**
      * @param string $canonical
      * @param string $auxDataID
-     * @return ?AuxData
+     * @return AuxData
      *
+     * @throws CertaintyException
      * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
+     * @throws ExtensionException
      * @throws SodiumException
+     * @throws UnknownState
      */
     protected function fetchAuxDataInternal(
         string $canonical,
         string $auxDataID
-    ): ?AuxData {
-        if (is_null($this->httpClient)) {
-            throw new ClientException('HTTP client not set.');
-        }
-        $auxDataResponse = $this->httpClient->get(
-            $this->url . '/api/actor/' . urlencode($canonical) . '/auxiliary/' . urlencode($auxDataID)
+    ): AuxData {
+        $body = $this->api(
+            'actor/' . rawurlencode($canonical) . '/auxiliary/' . rawurlencode($auxDataID),
+            'actor/get-aux'
         );
-        if ($auxDataResponse->getStatusCode() !== 200) {
-            return null;
+        $type = Wire::field($body, 'aux-type');
+        $data = Wire::field($body, 'aux-data');
+        if (Wire::field($body, 'actor-id') !== $canonical) {
+            throw new ClientException('Wrong Actor for auxiliary data');
         }
-        $this->verifyHttpSignature($auxDataResponse);
-        try {
-            /** @var array{aux-type: string, aux-data: string, aux-id: string, actor-id: string} $body */
-            $body = $this->parseJsonResponse($auxDataResponse, 'fedi-e2ee:v1/api/actor/get-aux');
-            $this->assertKeysExist($body, ['aux-id', 'aux-type', 'aux-data', 'actor-id']);
-            $typeValidator = $this->registry->lookup($body['aux-type']);
-        } catch (ClientException | ExtensionException) {
-            return null;
+        if (Wire::field($body, 'aux-id') !== $auxDataID) {
+            throw new ClientException('Wrong auxiliary identifier');
         }
-        if (!$typeValidator->isValid($body['aux-data'])) {
-            return null;
+        $typeValidator = $this->registry->lookup($type);
+        if (!$typeValidator->isValid($data)) {
+            throw new ClientException('Incorrect auxiliary data');
         }
         return new AuxData(
-            type: $body['aux-type'],
-            data: $body['aux-data'],
-            id: $body['aux-id'],
-            actor: $body['actor-id'],
+            type: $type,
+            data: $data,
+            id: $auxDataID,
+            actor: $canonical,
         );
     }
 
     /**
+     * @throws CertaintyException
      * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
      * @throws SodiumException
+     * @throws UnknownState
      */
     public function fetchRecentMerkleRoot(): string
     {
-        $this->ensureHttpClientConfigured();
-        if (is_null($this->httpClient)) {
-            throw new ClientException('The http client is not injected');
-        }
-        $response = $this->httpClient->get($this->url . '/api/history');
-        $this->verifyHttpSignature($response);
-        $body = $this->parseJsonResponse($response, 'fedi-e2ee:v1/api/history');
-        if (!isset($body['merkle-root']) || !is_string($body['merkle-root'])) {
-            throw new ClientException('Invalid merkle-root format');
-        }
-        return $body['merkle-root'];
+        $body = $this->api('history', 'history');
+        Wire::timestamp($body, 'current-time');
+        Wire::timestamp($body, 'created');
+        return Head::parse($body)->root;
     }
 }

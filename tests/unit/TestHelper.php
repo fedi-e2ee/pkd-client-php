@@ -2,10 +2,13 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Tests;
 
-use FediE2EE\PKD\Crypto\HttpSignature;
-use FediE2EE\PKD\Crypto\SecretKey;
+use FediE2EE\PKD\Crypto\{
+    HttpSignature,
+    SecretKey
+};
 use GuzzleHttp\Psr7\Response;
-use ParagonIE\ConstantTime\Base64;
+use Throwable;
+use function base64_encode, hash, json_encode, time;
 
 /**
  * Test helper for creating properly signed HTTP responses for unit tests.
@@ -23,14 +26,18 @@ final class TestHelper
      * @param array<string, string|string[]> $headers Response headers
      * @param string $body Response body (typically JSON)
      * @param array<int, string> $headersToSign Headers to include in signature
+     * @return Response
+     *
+     * @throws Throwable
      */
     public static function createSignedResponse(
         SecretKey $serverKey,
         int $statusCode,
         array $headers,
         string $body,
-        array $headersToSign = ['content-type']
+        array $headersToSign = ['@status', 'content-type', 'content-digest']
     ): Response {
+        $headers['Content-Digest'] = 'sha-256=:' . base64_encode(hash('sha256', $body, true)) . ':';
         $response = new Response($statusCode, $headers, $body);
 
         $httpSig = new HttpSignature('sig1', 300);
@@ -50,6 +57,8 @@ final class TestHelper
      * @param SecretKey $serverKey The server's secret key for signing
      * @param array<string, mixed> $jsonData The JSON payload
      * @param string $pkdContext The !pkd-context value
+     *
+     * @throws Throwable
      */
     public static function createSignedJsonResponse(
         SecretKey $serverKey,
@@ -93,6 +102,9 @@ final class TestHelper
      * @param SecretKey $serverKey Server's signing key
      * @param string $actorId Canonical actor ID
      * @param array<int, array{public-key: string, key-id?: string, trusted?: bool}> $keys
+     * @return Response
+     *
+     * @throws Throwable
      */
     public static function createPublicKeysResponse(
         SecretKey $serverKey,
@@ -115,6 +127,9 @@ final class TestHelper
      * @param SecretKey $serverKey Server's signing key
      * @param string $actorId Canonical actor ID
      * @param array<int, array{aux-id: string, aux-type: string}> $auxiliary
+     * @return Response
+     *
+     * @throws Throwable
      */
     public static function createAuxInfoResponse(
         SecretKey $serverKey,
@@ -139,6 +154,9 @@ final class TestHelper
      * @param string $auxId Auxiliary data ID
      * @param string $auxType Auxiliary data type
      * @param string $auxData The actual auxiliary data
+     * @return Response
+     *
+     * @throws Throwable
      */
     public static function createAuxDataResponse(
         SecretKey $serverKey,
@@ -167,14 +185,18 @@ final class TestHelper
      * @param array<int, array{
      *     aux-id: string,
      *     aux-type: string,
-     *     aux-data: string,
-     *     actor-id: string,
      *     inclusion-proof: array<string>,
-     *     merkle-leaf: string,
-     *     leaf-index: int
+     *     entry: string,
+     *     record-root: string,
+     *     merkle-root: string,
+     *     tree-size: string,
+     *     leaf-index: string
      * }> $auxiliary Array of aux data with proofs
      * @param string $merkleRoot The merkle root (prefixed)
      * @param int $treeSize Total tree size
+     * @return Response
+     *
+     * @throws Throwable
      */
     public static function createAuxInfoWithProofsResponse(
         SecretKey $serverKey,
@@ -189,7 +211,7 @@ final class TestHelper
                 'actor-id' => $actorId,
                 'auxiliary' => $auxiliary,
                 'merkle-root' => $merkleRoot,
-                'tree-size' => $treeSize
+                'tree-size' => (string) $treeSize
             ],
             'fedi-e2ee:v1/api/actor/aux-info'
         );

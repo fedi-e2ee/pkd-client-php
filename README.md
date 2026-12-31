@@ -26,10 +26,24 @@ composer require fedi-e2ee/pkd-client
 <?php
 use FediE2EE\PKD\ReadOnlyClient;
 use FediE2EE\PKD\Crypto\PublicKey;
+use FediE2EE\PKD\Verification\{
+    Policy,
+    StateStore
+};
 
-// Setup client
-$directoryPublicKey = new PublicKey('public key goes here', 'ed25519');
-$client = new ReadonlyClient('https://pkd.example.com', $directoryPublicKey);
+// Load the three public keys from trusted configuration.
+$url = 'https://pkd.example.com';
+$directoryPublicKey = new PublicKey($httpKeyBytes, 'ed25519');
+$client = new ReadOnlyClient($url, $directoryPublicKey);
+
+// Specify a verification policy
+$client->withVerification(new Policy(
+    logUrl: $url,
+    logKeys: [0 => new PublicKey($logKeyBytes, 'ml-dsa-44')],
+    witnesses: ['https://witness.example.org' => new PublicKey($witnessKeyBytes, 'ml-dsa-44')],
+    threshold: 1,
+    store: new StateStore('/var/lib/my-app/pkd'), // Existing private, writable directory
+));
 
 // Fetch public keys with Merkle proof verification (recommended)
 $publicKeys = $client->fetchPublicKeys('soatok@furry.engineer');
@@ -43,8 +57,8 @@ var_dump($auxData); // array<VerifiedAuxData>
 
 ### Verified Methods (Recommended)
 
-The `fetch*()` methods verify Merkle inclusion proofs, ensuring each key or auxiliary data item is properly committed to
-the PKD's append-only Merkle tree:
+These methods verify Merkle inclusion proofs and replay the log to check the Actor's complete active set at a head
+signed by the configured witness quorum.
 
 * `fetchPublicKeys(string $actor)` → `VerifiedPublicKey[]`
 * `fetchAuxData(string $actor, string $auxDataType)` → `VerifiedAuxData[]`
@@ -64,7 +78,6 @@ available too:
 
 ### Hash Function Validation
 
-The verified methods accept an optional `$hashFunc` parameter (default: `'sha256'`). Only cryptographically secure hash
-functions are accepted: `sha256`, `sha384`, `sha512`, and `blake2b`.
+The verified methods accept an optional `$hashFunc` parameter. PKD v1 requires the default, `'sha256'`.
 
 Attempting to use any other hash function will throw a `ClientException`.

@@ -4,4 +4,4 @@ namespace FediE2EE\PKD\Exceptions;
 
 use Exception;
 
-final class ClientException extends Exception {}
+class ClientException extends Exception {}

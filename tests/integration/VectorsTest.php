@@ -2,34 +2,43 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\IntegrationTests;
 
-use FediE2EE\PKD\Crypto\Exceptions\BundleException;
 use FediE2EE\PKD\Crypto\Exceptions\CryptoException;
-use FediE2EE\PKD\Crypto\Exceptions\InputException;
-use FediE2EE\PKD\Crypto\Exceptions\NotImplementedException;
 use FediE2EE\PKD\Crypto\Enums\ProtocolVersion;
-use FediE2EE\PKD\Crypto\Merkle\Tree;
-use FediE2EE\PKD\Crypto\Protocol\Bundle;
-use FediE2EE\PKD\Crypto\Protocol\EncryptedActions\EncryptedBurnDown;
-use FediE2EE\PKD\Crypto\Protocol\Parser;
-use FediE2EE\PKD\Crypto\Protocol\SignedMessage;
-use FediE2EE\PKD\Crypto\PublicKey;
-use FediE2EE\PKD\Crypto\SecretKey;
-use FediE2EE\PKD\Exceptions\ClientException;
+use FediE2EE\PKD\Crypto\Merkle\{
+    InclusionProof,
+    Tree
+};
+use FediE2EE\PKD\Crypto\Protocol\{
+    Bundle,
+    EncryptedActions\EncryptedBurnDown,
+    LogEntry,
+    Parser,
+    SignedMessage
+};
+use FediE2EE\PKD\Crypto\{
+    PublicKey,
+    SecretKey
+};
 use FediE2EE\PKD\ReadOnlyClient;
+use FediE2EE\PKD\Verification\Wire;
 use JsonException;
 use ParagonIE\ConstantTime\Base64UrlSafe;
 use ParagonIE\HPKE\Factory;
-use ParagonIE\HPKE\HPKEException;
-use ParagonIE\HPKE\KEM\PQKEM\Algorithm;
-use ParagonIE\HPKE\KEM\PQKEM\DecapsKey;
-use ParagonIE\HPKE\KEM\PQKEM\EncapsKey;
-use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\Group;
+use ParagonIE\HPKE\KEM\PQKEM\{
+    Algorithm,
+    DecapsKey,
+    EncapsKey
+};
+use PHPUnit\Framework\Attributes\{
+    CoversClass,
+    DataProvider,
+    Group
+};
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use SodiumException;
-use function array_map, count, file_exists, file_get_contents, json_decode, strlen, substr;
+use Throwable;
+use function array_map, count, file_exists, file_get_contents, json_decode, str_repeat, strlen, substr;
 
 /**
  * Test vector-based tests for PKD client.
@@ -174,8 +183,7 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     #[DataProvider('provideTestCases')]
     public function testIncrementalMerkleRootChain(array $tc): void
@@ -185,7 +193,7 @@ class VectorsTest extends TestCase
         foreach ($tc['steps'] as $i => $step) {
             $this->assertSame(
                 $step['merkle-root-before'],
-                $tree->getEncodedRoot(),
+                $tree->getSize() === 0 ? Wire::FIRST : $tree->getEncodedRoot(),
                 "Root-before mismatch at step {$i} in {$tc['name']}"
             );
 
@@ -212,10 +220,7 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     #[DataProvider('provideNonEmptyTreeCases')]
     public function testInclusionProofVerification(array $tc): void
@@ -264,6 +269,8 @@ class VectorsTest extends TestCase
 
     /**
      * Every step's signed-message must parse as a valid Bundle.
+     *
+     * @throws Throwable
      */
     #[DataProvider('provideStepsForSignature')]
     public function testSignedMessageParsesAsBundle(
@@ -283,9 +290,7 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     #[DataProvider('provideStepsForSignature')]
     public function testSignedMessageSignatureVerification(
@@ -370,6 +375,9 @@ class VectorsTest extends TestCase
         );
     }
 
+    /**
+     * @throws Throwable
+     */
     #[DataProvider('provideTestCases')]
     public function testMerkleRootFormat(array $tc): void
     {
@@ -397,9 +405,7 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * @throws BundleException
-     * @throws HPKEException
-     * @throws InputException
+     * @throws Throwable
      */
     #[DataProvider('provideStepsForSignature')]
     public function testHpkeWrappedMessageDecryption(
@@ -408,22 +414,16 @@ class VectorsTest extends TestCase
         array $step,
     ): void {
         $hpkeWrapped = $step['hpke-wrapped-message'] ?? '';
-        if ($hpkeWrapped === '') {
-            $this->markTestSkipped(
-                "No HPKE-wrapped message at step {$stepIdx}"
-            );
-        }
-
         // BurnDown is sent unencrypted
         $action = json_decode(
             $step['signed-message'],
             true
         )['action'];
         if ($action === 'BurnDown') {
-            $this->markTestSkipped(
-                "BurnDown is not HPKE-encrypted"
-            );
+            $this->assertSame('', $hpkeWrapped, "Unexpected encrypted reset at step {$stepIdx}");
+            return;
         }
+        $this->assertNotSame('', $hpkeWrapped, "Missing encrypted message at step {$stepIdx}");
 
         $parser = new Parser();
         $hpkeDecapsKeyBytes = Base64UrlSafe::decodeNoPadding(
@@ -475,7 +475,36 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * @throws JsonException
+     * @throws Throwable
+     */
+    public function testCanonicalRecordsAndThreeLeafRawEntryTree(): void
+    {
+        $fixture = json_decode(
+            file_get_contents(__DIR__ . '/../TestVectors/v1.json'),
+            true,
+            flags: JSON_THROW_ON_ERROR
+        );
+        $key = new PublicKey(Base64UrlSafe::decodeNoPadding($fixture['log-key']), 'mldsa44');
+        $client = new ReadOnlyClient('https://pkd.test', $key);
+        foreach ($fixture['records'] as $index => $record) {
+            $entry = LogEntry::fromEncoded($record['entry']);
+            $this->assertTrue($entry->verify($key, $record['message']));
+            $proof = InclusionProof::fromV1Fields((string) $index, $fixture['paths'][$index]);
+            $this->assertTrue(
+                $client->verifyInclusionProof(
+                    'sha256',
+                    $fixture['root'],
+                    $entry->encode(),
+                    $proof,
+                    3
+                )
+            );
+        }
+        $this->assertCount(1, $fixture['paths'][2]);
+    }
+
+    /**
+     * @throws Throwable
      */
     public function testVectorVersion(): void
     {
@@ -486,7 +515,7 @@ class VectorsTest extends TestCase
     }
 
     /**
-     * @throws JsonException
+     * @throws Throwable
      */
     public function testVectorHasTestCases(): void
     {

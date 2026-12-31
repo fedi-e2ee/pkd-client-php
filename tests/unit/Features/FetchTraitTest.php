@@ -2,32 +2,34 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Tests\Features;
 
-use FediE2EE\PKD\Crypto\Exceptions\HttpSignatureException;
-use FediE2EE\PKD\Crypto\Exceptions\JsonException;
-use FediE2EE\PKD\Crypto\Exceptions\NetworkException;
-use FediE2EE\PKD\Crypto\Exceptions\NotImplementedException;
-use FediE2EE\PKD\Crypto\PublicKey;
-use FediE2EE\PKD\Crypto\SecretKey;
+use FediE2EE\PKD\Crypto\{
+    PublicKey,
+    SecretKey
+};
 use FediE2EE\PKD\EndUserClient;
 use FediE2EE\PKD\Exceptions\ClientException;
-use FediE2EE\PKD\Extensions\ExtensionException;
-use FediE2EE\PKD\Extensions\ExtensionInterface;
-use FediE2EE\PKD\Extensions\Registry;
+use FediE2EE\PKD\Extensions\{
+    ExtensionInterface,
+    Registry
+};
 use FediE2EE\PKD\Features\FetchTrait;
 use FediE2EE\PKD\ReadOnlyClient;
 use FediE2EE\PKD\Tests\TestHelper;
 use FediE2EE\PKD\Values\AuxData;
+use FediE2EE\PKD\Verification\Wire;
 use GuzzleHttp\Client as HttpClient;
-use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
-use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\{
+    CoversClass,
+    Group
+};
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
-use SodiumException;
+use Throwable;
+use function json_encode, urlencode;
 
 #[CoversClass(ReadOnlyClient::class)]
 #[CoversClass(EndUserClient::class)]
@@ -39,9 +41,12 @@ class FetchTraitTest extends TestCase
 
     private SecretKey $serverKey;
     private PublicKey $pk;
-    private string $url = 'http://pkd.test';
+    private string $url = 'https://pkd.test';
     private Registry $registry;
 
+    /**
+     * @throws Throwable
+     */
     protected function setUp(): void
     {
         $this->serverKey = SecretKey::generate();
@@ -71,13 +76,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysBuildsCorrectUrl(): void
     {
@@ -107,13 +106,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysVerifiesHttpSignature(): void
     {
@@ -137,13 +130,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysAssertRequiredKeys(): void
     {
@@ -160,18 +147,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$webFingerResponse, $keysResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Key is not set in body: actor-id');
+        $this->expectExceptionMessage('Missing or invalid actor-id');
         $this->fetchUnverifiedPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysSetsMetadata(): void
     {
@@ -204,13 +185,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnNon200(): void
     {
@@ -224,16 +199,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = new HttpClient(['handler' => $handlerStack, 'http_errors' => false]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Could not retrieve public keys');
+        $this->expectExceptionMessage('Invalid HTTP Signature');
         $this->fetchUnverifiedPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataBuildsCorrectUrl(): void
     {
@@ -292,13 +263,9 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
-    public function testFetchAuxDataSkipsMalformedEntries(): void
+    public function testFetchAuxDataRejectsMalformedEntries(): void
     {
         $actorUrl = 'https://example.com/users/bob';
 
@@ -344,19 +311,12 @@ class FetchTraitTest extends TestCase
 
         $this->httpClient = $this->createMockClient([$webFingerResponse, $auxInfoResponse, $auxDataResponse]);
 
-        $result = $this->fetchUnverifiedAuxData('bob@example.com', 'test-type');
-
-        // Only the valid entry should be fetched
-        $this->assertCount(1, $result);
-        $this->assertSame('valid-data', $result[0]->data);
+        $this->expectException(ClientException::class);
+        $this->fetchUnverifiedAuxData('bob@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchRecentMerkleRootBuildsCorrectUrl(): void
     {
@@ -364,7 +324,7 @@ class FetchTraitTest extends TestCase
 
         $merkleResponse = TestHelper::createSignedJsonResponse(
             $this->serverKey,
-            ['merkle-root' => 'pkd-mr-v1:ABC123'],
+            ['tree-size' => '0', 'current-time' => '0', 'created' => '0', 'merkle-root' => Wire::EMPTY],
             'fedi-e2ee:v1/api/history'
         );
 
@@ -372,7 +332,7 @@ class FetchTraitTest extends TestCase
 
         $root = $this->fetchRecentMerkleRoot();
 
-        $this->assertSame('pkd-mr-v1:ABC123', $root);
+        $this->assertSame(Wire::EMPTY, $root);
         $this->assertCount(1, $history);
         /** @var RequestInterface $request */
         $request = $history[0]['request'];
@@ -380,11 +340,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchRecentMerkleRootVerifiesSignature(): void
     {
@@ -404,11 +360,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataThrowsWhenAuxiliaryKeyMissing(): void
     {
@@ -442,16 +394,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$webFingerResponse, $auxInfoResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Key is not set in body: auxiliary');
+        $this->expectExceptionMessage('Expected a list in auxiliary');
         $this->fetchUnverifiedAuxData('bob@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataReturnsMultipleItems(): void
     {
@@ -528,10 +476,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataByIdVerifiesSignature(): void
     {
@@ -555,17 +500,13 @@ class FetchTraitTest extends TestCase
         // Signature verification throws before the try-catch block
         $this->expectException(ClientException::class);
         $this->expectExceptionMessage('Invalid HTTP Signature');
-        $this->fetchAuxDataByID('bob@example.com', 'aux-001');
+        $this->fetchUnverifiedAuxDataByID('bob@example.com', 'aux-001');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
-    public function testFetchAuxDataByIdSkipsResponseMissingRequiredKeys(): void
+    public function testFetchAuxDataByIdRejectsMissingRequiredKeys(): void
     {
         $actorUrl = 'https://example.com/users/bob';
 
@@ -601,17 +542,12 @@ class FetchTraitTest extends TestCase
 
         $this->httpClient = $this->createMockClient([$webFingerResponse, $auxDataResponse]);
 
-        // Should return null because of missing key
-        $result = $this->fetchAuxDataByID('bob@example.com', 'aux-001');
-        $this->assertNull($result);
+        $this->expectException(ClientException::class);
+        $this->fetchUnverifiedAuxDataByID('bob@example.com', 'aux-001');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataReturnsEmptyArrayWhenNoMatchingTypes(): void
     {
@@ -656,13 +592,7 @@ class FetchTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnNonArrayPublicKeys(): void
     {
@@ -681,18 +611,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$webFingerResponse, $keysResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid public-keys format');
+        $this->expectExceptionMessage('Expected a list in public-keys');
         $this->fetchUnverifiedPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnMalformedKeyEntry(): void
     {
@@ -713,18 +637,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$webFingerResponse, $keysResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid public key entry');
+        $this->expectExceptionMessage('Invalid row in public-keys');
         $this->fetchUnverifiedPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws JsonException
-     * @throws NetworkException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnMissingPublicKeyField(): void
     {
@@ -745,16 +663,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$webFingerResponse, $keysResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid public key entry');
+        $this->expectExceptionMessage('Missing or invalid public-key');
         $this->fetchUnverifiedPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataThrowsOnNonArrayAuxiliary(): void
     {
@@ -790,16 +704,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$webFingerResponse, $auxInfoResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid auxiliary format');
+        $this->expectExceptionMessage('Expected a list in auxiliary');
         $this->fetchUnverifiedAuxData('bob@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
     public function testFetchAuxDataThrowsOnNon200WithCorrectMessage(): void
     {
@@ -829,16 +739,12 @@ class FetchTraitTest extends TestCase
         $this->httpClient = new HttpClient(['handler' => $handlerStack, 'http_errors' => false]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Could not retrieve auxiliary data');
+        $this->expectExceptionMessage('Invalid HTTP Signature');
         $this->fetchUnverifiedAuxData('bob@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchMerkleRootThrowsOnNonStringRoot(): void
     {
@@ -851,17 +757,14 @@ class FetchTraitTest extends TestCase
         $this->httpClient = $this->createMockClient([$merkleResponse]);
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid merkle-root format');
+        $this->expectExceptionMessage('Missing or invalid');
         $this->fetchRecentMerkleRoot();
     }
 
     /**
-     * @throws ClientException
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws NetworkException
+     * @throws Throwable
      */
-    public function testFetchAuxDataInternalReturnsNullOnNon200(): void
+    public function testFetchAuxDataRejectsUnsignedNon200(): void
     {
         $actorUrl = 'https://example.com/users/bob';
 
@@ -872,7 +775,7 @@ class FetchTraitTest extends TestCase
         $handlerStack = HandlerStack::create($mock);
         $this->httpClient = new HttpClient(['handler' => $handlerStack, 'http_errors' => false]);
 
-        $result = $this->fetchAuxDataByID('bob@example.com', 'nonexistent-id');
-        $this->assertNull($result);
+        $this->expectException(ClientException::class);
+        $this->fetchUnverifiedAuxDataByID('bob@example.com', 'nonexistent-id');
     }
 }

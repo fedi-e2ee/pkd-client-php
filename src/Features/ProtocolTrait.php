@@ -2,10 +2,19 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Features;
 
-use FediE2EE\PKD\Crypto\AttributeEncryption\AttributeKeyMap;
+use FediE2EE\PKD\{
+    Exceptions\ClientException,
+    Verification\Wire
+};
+use FediE2EE\PKD\Crypto\{
+    AttributeEncryption\AttributeKeyMap,
+    Protocol\Bundle,
+    PublicKey,
+    SecretKey
+};
 use FediE2EE\PKD\Crypto\Exceptions\{
     CryptoException,
-    HttpSignatureException,
+    InputException,
     JsonException,
     NetworkException,
     NotImplementedException
@@ -19,24 +28,21 @@ use FediE2EE\PKD\Crypto\Protocol\Actions\{
     MoveIdentity,
     RevokeAuxData,
     RevokeKey,
-    RevokeKeyThirdParty,
     UndoFireproof
 };
-use FediE2EE\PKD\Crypto\Protocol\Bundle;
-use FediE2EE\PKD\Crypto\PublicKey;
-use FediE2EE\PKD\Crypto\SecretKey;
-use FediE2EE\PKD\Exceptions\ClientException;
 use GuzzleHttp\Exception\GuzzleException;
+use ParagonIE\Certainty\Exception\CertaintyException;
+use ParagonIE\PQCrypto\Exception\{
+    MLDSAInternalException,
+    PQCryptoCompatException
+};
 use SodiumException;
-use function is_null;
 
 /**
  * Protocol message creation trait.
  *
  * Provides methods to create PKD protocol messages (AddKey, RevokeKey, etc.)
  * with proper encryption and signing.
- *
- * @property SecretKey $sk
  */
 trait ProtocolTrait
 {
@@ -45,10 +51,11 @@ trait ProtocolTrait
     //= https://raw.githubusercontent.com/fedi-e2ee/public-key-directory-specification/refs/heads/main/Specification.md#addkey
     //# An `AddKey` message associated with an Actor is intended to associate a new Public Key to this actor.
     /**
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
@@ -71,10 +78,11 @@ trait ProtocolTrait
     //= https://raw.githubusercontent.com/fedi-e2ee/public-key-directory-specification/refs/heads/main/Specification.md#revokekey
     //# A `RevokeKey` message marks an existing public key as untrusted.
     /**
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
@@ -93,30 +101,14 @@ trait ProtocolTrait
         return $this->getHandler()->handle($revokeKey, $this->sk, $keyring, $recent);
     }
 
-    //= https://raw.githubusercontent.com/fedi-e2ee/public-key-directory-specification/refs/heads/main/Specification.md#revokekeythirdparty
-    //# This is a special message type in two ways:
-    /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
-     */
-    protected function createRevokeKeyThirdParty(string $token): Bundle
-    {
-        $recent = $this->preamble();
-        $rktp = new RevokeKeyThirdParty($token);
-        return $this->getHandler()->handle($rktp, $this->sk, new AttributeKeyMap(), $recent);
-    }
-
     //= https://raw.githubusercontent.com/fedi-e2ee/public-key-directory-specification/refs/heads/main/Specification.md#moveidentity
     //# This moves all the mappings from the old Actor ID to the new Actor ID.
     /**
+     * @throws CertaintyException
      * @throws ClientException
      * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
      * @throws JsonException
      * @throws NetworkException
      * @throws NotImplementedException
@@ -139,7 +131,9 @@ trait ProtocolTrait
      * @throws ClientException
      * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
+     * @throws JsonException
+     * @throws NetworkException
      * @throws NotImplementedException
      * @throws SodiumException
      */
@@ -155,6 +149,16 @@ trait ProtocolTrait
 
     //= https://raw.githubusercontent.com/fedi-e2ee/public-key-directory-specification/refs/heads/main/Specification.md#fireproof
     //# `Fireproof` opts out of this recovery
+    /**
+     * @throws ClientException
+     * @throws CryptoException
+     * @throws GuzzleException
+     * @throws InputException
+     * @throws JsonException
+     * @throws NetworkException
+     * @throws NotImplementedException
+     * @throws SodiumException
+     */
     protected function createFireproof(string $actor): Bundle
     {
         $recent = $this->preamble();
@@ -167,6 +171,16 @@ trait ProtocolTrait
 
     //= https://raw.githubusercontent.com/fedi-e2ee/public-key-directory-specification/refs/heads/main/Specification.md#undofireproof
     //# This reverts the Fireproof status for a given Actor, re-enabling account recovery by instance administrators.
+    /**
+     * @throws ClientException
+     * @throws CryptoException
+     * @throws GuzzleException
+     * @throws InputException
+     * @throws JsonException
+     * @throws NetworkException
+     * @throws NotImplementedException
+     * @throws SodiumException
+     */
     protected function createUndoFireproof(string $actor): Bundle
     {
         $recent = $this->preamble();
@@ -181,7 +195,9 @@ trait ProtocolTrait
      * @throws ClientException
      * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
+     * @throws JsonException
+     * @throws NetworkException
      * @throws NotImplementedException
      * @throws SodiumException
      */
@@ -200,7 +216,9 @@ trait ProtocolTrait
      * @throws ClientException
      * @throws CryptoException
      * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws InputException
+     * @throws JsonException
+     * @throws NetworkException
      * @throws NotImplementedException
      * @throws SodiumException
      */
@@ -211,13 +229,21 @@ trait ProtocolTrait
         ?string $auxDataId = null
     ): Bundle {
         $recent = $this->preamble();
-        if (is_null($data) && is_null($auxDataId)) {
+        if ($auxDataId !== null) {
+            $normalized = Wire::normalizeAuxId($auxDataId);
+            if ($data !== null) {
+                if ($normalized !== Wire::auxId($type, $data)) {
+                    throw new ClientException('Auxiliary identifier mismatch');
+                }
+            }
+        } elseif ($data === null) {
             throw new ClientException('Either the data or ID must be provided');
         }
         $revokeAuxData = new RevokeAuxData($actor, $type, $data, $auxDataId);
-        $keyring = (new AttributeKeyMap())
-            ->addRandomKey('actor')
-            ->addRandomKey('aux-data');
+        $keyring = (new AttributeKeyMap())->addRandomKey('actor');
+        if ($data !== null) {
+            $keyring->addRandomKey('aux-data');
+        }
 
         return $this->getHandler()->handle($revokeAuxData, $this->sk, $keyring, $recent);
     }
@@ -225,9 +251,9 @@ trait ProtocolTrait
     /**
      * @throws ClientException
      * @throws CryptoException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
+     * @throws MLDSAInternalException
      * @throws NotImplementedException
+     * @throws PQCryptoCompatException
      * @throws SodiumException
      */
     protected function createCheckpoint(
@@ -237,7 +263,23 @@ trait ProtocolTrait
         string $toDirectoryUrl,
         string $toValidatedMerkleRoot
     ): Bundle {
-        $recent = $this->preamble();
+        $this->assertSecretKeySet();
+        Wire::https($fromDirectoryUrl);
+        Wire::https($toDirectoryUrl);
+        Wire::root($fromMerkleRoot);
+        Wire::root($toValidatedMerkleRoot);
+        if ($toDirectoryUrl !== $this->url) {
+            throw new ClientException('Checkpoint destination does not match the selected directory');
+        }
+        if ($fromPublicKey->toString() !== $this->sk->getPublicKey()->toString()) {
+            throw new ClientException('Checkpoint sender key does not match the signing key');
+        }
+        if ($fromMerkleRoot === Wire::FIRST) {
+            throw new ClientException('Invalid checkpoint sender root');
+        }
+        if ($toValidatedMerkleRoot === Wire::FIRST) {
+            throw new ClientException('Invalid checkpoint recipient root');
+        }
         $checkpoint = new Checkpoint(
             $fromDirectoryUrl,
             $fromMerkleRoot,
@@ -246,20 +288,16 @@ trait ProtocolTrait
             $toValidatedMerkleRoot,
         );
         $keyring = (new AttributeKeyMap()); // empty
-        return $this->getHandler()->handle($checkpoint, $this->sk, $keyring, $recent);
+        return $this->getHandler()->handle($checkpoint, $this->sk, $keyring);
     }
 
     /**
      * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @phpstan-assert SecretKey $this->sk
      */
     private function preamble(): string
     {
         $this->assertSecretKeySet();
-        $this->fetchServerInfo();
         return $this->getRecentMerkleRoot();
     }
 }

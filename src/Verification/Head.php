@@ -48,6 +48,14 @@ final readonly class Head
         );
     }
 
+    public function equals(self $other): bool
+    {
+        if ($this->size !== $other->size) {
+            return false;
+        }
+        return hash_equals($this->root, $other->root);
+    }
+
     /**
      * @throws ClientException
      */
@@ -75,7 +83,7 @@ final readonly class Head
         $index = Wire::coordinate($row, 'leaf-index');
         /** @var mixed $proof */
         $proof = $row->{'inclusion-proof'} ?? null;
-        if (self::parse($row) != $this) {
+        if (!$this->equals(self::parse($row))) {
             throw new ClientException('Proof and lookup have different heads');
         }
         if ($index >= $this->size) {

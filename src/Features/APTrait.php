@@ -130,13 +130,20 @@ trait APTrait
                 'allow_redirects' => false,
                 'timeout' => 30.0,
                 'connect_timeout' => 10.0,
-                'verify' => (new RemoteFetch(
-                    dirname(__DIR__, 2) . '/.data'
-                ))
-                    ->getLatestBundle(true, !defined('IS_TESTING'))
-                    ->getFilePath()
+                'verify' => $this->getCaBundlePath()
             ]);
         }
+    }
+
+    /**
+     * @throws CertaintyException
+     * @throws SodiumException
+     */
+    private function getCaBundlePath(): string
+    {
+        return (new RemoteFetch(dirname(__DIR__, 2) . '/.data'))
+            ->getLatestBundle(true, !defined('IS_TESTING'))
+            ->getFilePath();
     }
 
     public function setHttpClient(HttpClient $httpClient): static

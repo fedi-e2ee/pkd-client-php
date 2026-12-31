@@ -27,6 +27,11 @@ class APTraitTest extends TestCase
         $this->pk = SecretKey::generate()->getPublicKey();
     }
 
+    private function getCaBundlePath(): string
+    {
+        return 'test-ca-bundle.pem';
+    }
+
     private function createMockClient(array $responses): HttpClient
     {
         $mock = new MockHandler($responses);
@@ -236,6 +241,7 @@ class APTraitTest extends TestCase
         $this->ensureHttpClientConfigured();
 
         $this->assertInstanceOf(HttpClient::class, $this->httpClient);
+        $this->assertSame('test-ca-bundle.pem', $this->httpClient->getConfig('verify'));
     }
 
     public function testEnsureHttpClientConfiguredDoesNotOverwrite(): void

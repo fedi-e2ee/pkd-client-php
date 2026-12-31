@@ -32,6 +32,7 @@ use function array_is_list,
 
 final class Wire
 {
+    private const AUX_DATA_ID_LABEL = 'FediPKD1-Auxiliary-Data-IDKeyGen';
     public const FIRST = 'pkd-mr-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
     public const EMPTY = 'pkd-mr-v1:47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU';
 
@@ -157,10 +158,11 @@ final class Wire
 
     public static function auxId(string $type, string $data): string
     {
+        /** @psalm-suppress TaintedHardcodedSecret */
         return Base64UrlSafe::encodeUnpadded(hash_hmac(
             'sha256',
             LogEntry::preAuthEncode(['aux_type', $type, 'data', $data]),
-            'FediPKD1-Auxiliary-Data-IDKeyGen',
+            self::AUX_DATA_ID_LABEL,
             true
         ));
     }

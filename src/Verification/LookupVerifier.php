@@ -42,7 +42,7 @@ final readonly class LookupVerifier
         $history = ($this->get)('history', 'history');
         Wire::timestamp($history, 'current-time');
         Wire::timestamp($history, 'created');
-        if (Head::parse($history) != $head) {
+        if (!$head->equals(Head::parse($history))) {
             throw new UnknownState('Directory head changed during lookup. Retry the entire lookup.');
         }
         return $this->policy->observations($head, $history);
@@ -231,7 +231,7 @@ final readonly class LookupVerifier
                 }
             }
         }
-        if ($cursor != $head) {
+        if (!$cursor->equals($head)) {
             throw new ClientException('Reconstructed history disagrees with the selected head');
         }
         $this->checkPin($state);

@@ -22,7 +22,7 @@
   "require": {
     "ext-curl": "*",
     "ext-filter": "*",
-    "php": "^8.2",
+    "php": "^8.3",
     "fedi-e2ee/pkd-crypto": "dev-spec-updates",
     "fedi-e2ee/pkd-extensions": "^0|^1",
     "guzzlehttp/guzzle": "^7",

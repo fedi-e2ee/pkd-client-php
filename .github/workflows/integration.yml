@@ -37,10 +37,10 @@ jobs:
         run: composer install --no-progress --prefer-dist
 
       - name: Clone mini-fedi-server
-        run: git clone --branch spec-updates https://github.com/soatok/mini-fedi-server.git
+        run: git clone https://github.com/soatok/mini-fedi-server.git
 
       - name: Clone pkd-server-php
-        run: git clone --branch spec-updates https://github.com/fedi-e2ee/pkd-server-php.git
+        run: git clone https://github.com/fedi-e2ee/pkd-server-php.git
 
       - name: Initialize mini-fedi-server
         run: |

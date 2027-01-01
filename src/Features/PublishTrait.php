@@ -2,41 +2,64 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Features;
 
-use FediE2EE\PKD\Crypto\Exceptions\{
-    HttpSignatureException,
-    JsonException,
-    NotImplementedException
+use FediE2EE\PKD\{
+    Exceptions\ClientException,
+    Exceptions\UnknownState,
+    Values\ServerHPKE,
+    Verification\Wire
 };
-use FediE2EE\PKD\Crypto\HttpSignature;
+use GuzzleHttp\Exception\GuzzleException;
+use FediE2EE\PKD\Crypto\{
+    Exceptions\BundleException,
+    Exceptions\CryptoException,
+    Exceptions\HttpSignatureException,
+    Exceptions\InputException,
+    Exceptions\JsonException,
+    Exceptions\NetworkException,
+    HttpSignature,
+    SecretKey
+};
 use FediE2EE\PKD\Crypto\Protocol\{
     Bundle,
-    Handler,
-    HPKEAdapter,
+    CanonicalJson,
+    Handler
 };
-use FediE2EE\PKD\Crypto\SecretKey;
-use FediE2EE\PKD\Exceptions\ClientException;
-use FediE2EE\PKD\Values\ServerHPKE;
-use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Psr7\Request;
-use ParagonIE\ConstantTime\Base64UrlSafe;
-use ParagonIE\HPKE\{
-    AEAD\AES128GCM,
-    AEAD\AES256GCM,
-    AEAD\ChaCha20Poly1305,
-    Hash,
-    HPKE,
-    KDF\HKDF,
-    KEM\DHKEM\Curve,
-    KEM\DHKEM\EncapsKey,
-    KEM\DiffieHellmanKEM
+use JsonException as BaseJsonException;
+use ParagonIE\Certainty\Exception\CertaintyException;
+use ParagonIE\HPKE\Factory;
+use ParagonIE\HPKE\KEM\PQKEM\{
+    Algorithm,
+    EncapsKey
+};
+use ParagonIE\HPKE\HPKEException;
+use ParagonIE\PQCrypto\Exception\{
+    MLDSAInternalException,
+    PQCryptoCompatException
 };
 use Psr\Http\Client\ClientExceptionInterface;
+use Random\RandomException;
 use Psr\Http\Message\{
     RequestInterface,
     ResponseInterface
 };
+use SensitiveParameter;
 use SodiumException;
-use function array_key_exists, explode, hash_equals, in_array, is_null, is_string;
+use stdClass;
+use function base64_encode,
+    bin2hex,
+    hash,
+    hash_equals,
+    in_array,
+    is_null,
+    preg_match,
+    random_bytes,
+    rtrim,
+    str_contains,
+    str_starts_with,
+    strlen,
+    substr,
+    time;
 
 /**
  * Methods that clients will use for pushing messages to the Public key Directory
@@ -48,75 +71,176 @@ trait PublishTrait
     protected ?Handler $handler = null;
     protected ?string $recentMerkleRoot = null;
     protected ?string $serverActorInbox = null;
+    protected ?string $serverActor = null;
     protected ?ServerHPKE $serverHPKE = null;
 
     /**
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
+     * @throws HPKEException
      * @throws JsonException
+     * @throws SodiumException
+     * @throws UnknownState
      */
-    public function encryptBundle(Bundle $bundle): string
+    public function encryptBundle(Bundle $bundle, string $actor): string
     {
-        if (is_null($this->serverHPKE)) {
-            throw new ClientException('HPKE config is not defined');
+        if (in_array($bundle->getAction(), ['BurnDown', 'Checkpoint', 'RevokeKeyThirdParty'], true)) {
+            throw new ClientException('Expected an encrypted Actor action');
         }
-        $adapter = new HPKEAdapter($this->serverHPKE->ciphersuite);
-        return $adapter->seal($this->serverHPKE->encapsKey, $bundle->toJson());
+        $recipient = $this->fetchServerInfo();
+        return CanonicalJson::encode([
+            '!pkd-context' => 'fedi-e2ee:v1-encrypted-message',
+            'actor' => Wire::https($actor),
+            'hpke-ciphersuite' => $recipient->suite,
+            'hpke-key-id' => $recipient->keyId,
+            'encrypted-message' => $recipient->seal($bundle->toJson()),
+        ]);
     }
 
     /**
+     * @throws BaseJsonException
+     * @throws BundleException
+     * @throws CertaintyException
      * @throws ClientException
      * @throws ClientExceptionInterface
+     * @throws CryptoException
+     * @throws GuzzleException
+     * @throws HPKEException
+     * @throws HttpSignatureException
+     * @throws InputException
      * @throws JsonException
-     * @throws NotImplementedException
+     * @throws MLDSAInternalException
+     * @throws NetworkException
+     * @throws PQCryptoCompatException
+     * @throws RandomException
      * @throws SodiumException
-     */
-    protected function publishBundle(
-        SecretKey $httpSignatureSecretKey,
-        Bundle $bundle
-    ): ResponseInterface {
-        if (in_array($bundle->getAction(), ['BurnDown', 'Checkpoint'], true)) {
-            $body = $bundle->toJson();
-        } else {
-            $body = $this->encryptBundle($bundle);
-        }
-        return $this->publishString($httpSignatureSecretKey, $body);
-    }
-
-    /**
-     * @throws ClientException
-     * @throws ClientExceptionInterface
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws UnknownState
      */
     protected function publishString(
         SecretKey $httpSignatureSecretKey,
-        #[\SensitiveParameter] string $body
+        #[SensitiveParameter] string $body,
+        ?string $httpKeyId = null
     ): ResponseInterface {
-        if (is_null($this->httpClient)) {
+        $http = $this->httpClient;
+        if (is_null($http)) {
             throw new ClientException('The http client is not injected');
         }
-        if (is_null($this->serverActorInbox)) {
-            throw new ClientException('The actor inbox URL is not set');
+        $wrapper = CanonicalJson::object($body);
+        $context = Wire::field($wrapper, '!pkd-context');
+        $totpField = match ($context) {
+            'fedi-e2ee:v1/api/totp/enroll' => 'enrollment',
+            'fedi-e2ee:v1/api/totp/disenroll' => 'disenrollment',
+            'fedi-e2ee:v1/api/totp/rotate' => 'rotation',
+            default => null,
+        };
+        if ($totpField !== null) {
+            $url = rtrim($this->url, '/') . substr($context, strlen('fedi-e2ee:v1'));
+            $actor = Wire::https(Wire::field(Wire::objectField($wrapper, $totpField), 'actor-id'));
+        } else {
+            $actor = Wire::https(Wire::field($wrapper, 'actor'));
+            if ($context === 'fedi-e2ee:v1-encrypted-message') {
+                $this->checkEncryptedWrapper($wrapper);
+            } elseif ($context === 'fedi-e2ee:v1-plaintext-message') {
+                $inner = CanonicalJson::object(Wire::field($wrapper, 'message'));
+                if ($inner->action === 'BurnDown') {
+                    $url = rtrim($this->url, '/') . '/api/burndown';
+                } elseif ($inner->action !== 'Checkpoint') {
+                    throw new ClientException('Invalid plaintext action');
+                }
+            } else {
+                throw new ClientException('Invalid publication context');
+            }
+        }
+        $mediaType = 'application/json';
+        if (!isset($url)) {
+            if ($this->serverActor === null) {
+                $info = $this->api('info', 'info');
+                $handle = Wire::field($info, 'actor');
+                if (!str_starts_with($handle, 'https://')) {
+                    if (!preg_match('~^@?[^@/?#]+@([^@/?#]+)$~D', $handle, $parts)) {
+                        throw new ClientException('Invalid directory Actor handle');
+                    }
+                    $this->directoryTarget('https://' . $parts[1]);
+                }
+                $this->serverActor = $this->directoryTarget($this->canonicalize($handle));
+            }
+            $url = $this->serverActorInbox ?? $this->getInboxUrl($this->serverActor);
+            $to = [$this->serverActor];
+            $id = rtrim($actor, '/') . '/activities/' . bin2hex(random_bytes(16));
+            $body = CanonicalJson::encode([
+                '@context' => 'https://www.w3.org/ns/activitystreams', 'type' => 'Create',
+                'actor' => $actor, 'id' => $id, 'to' => $to,
+                'object' => [
+                    'type' => 'Note', 'id' => $id . '#note', 'attributedTo' => $actor,
+                    'to' => $to, 'content' => $body,
+                ],
+            ]);
+            $mediaType = 'application/activity+json';
         }
         $request = new Request(
             'POST',
-            $this->serverActorInbox,
+            $this->directoryTarget($url),
             [
-                'Content-Type' => 'application/json',
+                'Content-Type' => $mediaType,
+                'Content-Digest' => 'sha-256=:' . base64_encode(hash('sha256', $body, true)) . ':',
             ],
             $body
         );
         $signed = (new HttpSignature())->sign(
             $httpSignatureSecretKey,
             $request,
-            ['@method', '@path', 'content-type']
+            ['@method', '@path', 'content-type', 'content-digest'],
+            $httpKeyId ?? $actor . '#main-key'
         );
         if (!($signed instanceof RequestInterface)) {
-            throw new ClientException('An unexpected error has occurred with PKDCrypto.');
+            throw new ClientException('Expected a signed request');
         }
-        return $this->httpClient->sendRequest($signed);
+        if ($mediaType === 'application/activity+json') {
+            return $http->sendRequest($signed);
+        }
+
+        $response = $this->authenticatedResponse(
+            $http->send(
+                $signed,
+                [
+                    'allow_redirects' => false,
+                    'http_errors' => false,
+                    'decode_content' => false,
+                    'headers' => [
+                        'Accept' => 'application/json',
+                        'Accept-Encoding' => 'identity'
+                    ],
+                    'stream' => true,
+                ]
+            )
+        );
+        if ($response->getStatusCode() !== 200) {
+            throw new ClientException('Unexpected publication response status');
+        }
+        $message = $this->parseDirectoryObject($response);
+        $expected = $totpField === null ? 'fedi-e2ee:v1/api/burndown' : $context;
+        if (Wire::field($message, '!pkd-context') !== $expected) {
+            throw new ClientException('Unexpected publication context');
+        }
+        $timestamp = Wire::timestamp($message, 'time');
+        $now = time();
+        if ($timestamp < $now - $this->httpMaxAge) {
+            throw new ClientException('Publication response is too old');
+        }
+        if ($timestamp > $now + $this->httpSkew) {
+            throw new ClientException('Publication response is in the future');
+        }
+        $field = $totpField === null ? 'status' : 'success';
+        if (($message->$field ?? null) !== true) {
+            throw new ClientException('Publication was not acknowledged');
+        }
+        $response->getBody()->rewind();
+        return $response;
     }
 
+    /** @phpstan-assert SecretKey $this->sk */
     protected function assertSecretKeySet(): void
     {
         if (!($this->sk instanceof SecretKey)) {
@@ -133,87 +257,65 @@ trait PublishTrait
     }
 
     /**
+     * @throws CertaintyException
      * @throws ClientException
-     * @throws GuzzleException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
+     * @throws HPKEException
      * @throws SodiumException
+     * @throws UnknownState
      */
-    protected function fetchServerInfo(): void
+    protected function fetchServerInfo(): ServerHPKE
     {
         if (is_null($this->httpClient)) {
             throw new ClientException('The http client is not injected');
         }
-        // ActivityPub Actor for PKD Server:
-        if (is_null($this->serverActorInbox)) {
-            $response = $this->httpClient->get($this->url . '/api/info');
-            $this->verifyHttpSignature($response);
-            $info = $this->parseJsonResponse($response, 'fedi-e2ee:v1/api/info');
-            if (!array_key_exists('actor', $info) || !is_string($info['actor'])) {
-                throw new ClientException('The server actor does not exist');
-            }
-            if (!array_key_exists('public-key', $info) || !is_string($info['public-key'])) {
-                throw new ClientException('The server public key does not exist');
-            }
-            if (!hash_equals($this->pk->toString(), $info['public-key'])) {
-                // This SHOULD be caught by the HTTP Signature above, but just to be pedantic:
-                throw new ClientException('The server public key does not match');
-            }
-            $this->serverActorInbox = $this->getInboxUrl($info['actor']);
-        }
-
-        // HPKE info:
-        if (is_null($this->serverHPKE)) {
-            $response = $this->httpClient->get($this->url . '/api/server-public-key');
-            $this->verifyHttpSignature($response);
-            $results = $this->parseJsonResponse($response, 'fedi-e2ee:v1/api/server-public-key');
-            if (!array_key_exists('hpke-public-key', $results) || !is_string($results['hpke-public-key'])) {
-                throw new ClientException('The server public key does not exist');
-            }
-            $ciphersuite = $results['hpke-ciphersuite'] ?? 'Curve25519_SHA256_ChachaPoly';
-            if (!is_string($ciphersuite)) {
-                throw new ClientException('Invalid ciphersuite format');
-            }
-            $this->serverHPKE = $this->getInternalHpke($ciphersuite, $results['hpke-public-key']);
-        }
-    }
-
-    protected function getInternalHpke(string $ciphersuite, string $pk): ServerHPKE
-    {
-        [$curveName, $hash, $aead] = explode('_', $ciphersuite);
-        $curveName = strtolower($curveName);
-        if ($curveName !== 'curve25519' && $curveName !== 'x25519') {
-            throw new ClientException('Invalid curve: ' . $curveName);
-        }
-        $kdf = new HKDF(Hash::from(strtolower($hash)));
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        $hpke = new HPKE(
-            $kem,
-            $kdf,
-            match(strtolower($aead)) {
-                'aes128gcm' => new AES128GCM(),
-                'aes256gcm' => new AES256GCM(),
-                'chachapoly' => new ChaCha20Poly1305(),
-                default => throw new ClientException('Invalid AEAD: ' . $aead),
-            }
+        $info = $this->api('server-public-key', 'server-public-key');
+        Wire::timestamp($info, 'current-time');
+        $recipient = $this->getInternalHpke(
+            Wire::field($info, 'hpke-ciphersuite'),
+            Wire::field($info, 'hpke-public-key')
         );
-        $encapsKey = new EncapsKey(Curve::X25519, Base64UrlSafe::decodeNoPadding($pk));
-        return new ServerHPKE($hpke, $encapsKey);
+        $keyId = Wire::field($info, 'hpke-key-id');
+        Wire::bytes($keyId, 32);
+        if (!hash_equals($recipient->keyId, $keyId)) {
+            throw new ClientException('HPKE key binding mismatch');
+        }
+        if ($this->serverHPKE === null) {
+            return $recipient;
+        }
+        if ($this->serverHPKE->keyId !== $keyId) {
+            throw new ClientException('HPKE key does not match the pinned recipient');
+        }
+        if ($this->serverHPKE->suite !== $recipient->suite) {
+            throw new ClientException('HPKE suite does not match the pinned suite');
+        }
+        return $recipient;
     }
 
     /**
      * @throws ClientException
-     * @throws HttpSignatureException
-     * @throws NotImplementedException
-     * @throws GuzzleException
+     * @throws HPKEException
+     */
+    protected function getInternalHpke(string $ciphersuite, string $pk): ServerHPKE
+    {
+        if ($ciphersuite !== ServerHPKE::SUITE) {
+            throw new ClientException('Unsupported HPKE suite');
+        }
+        return new ServerHPKE(
+            Factory::xwing_hkdf_sha256_chacha20poly1305(),
+            new EncapsKey(Algorithm::XWing, Wire::bytes($pk, 1216))
+        );
+    }
+
+    /**
+     * @throws CertaintyException
+     * @throws ClientException
      * @throws SodiumException
+     * @throws UnknownState
      */
     protected function getRecentMerkleRoot(): string
     {
-        if (is_null($this->recentMerkleRoot)) {
-            $this->recentMerkleRoot = $this->fetchRecentMerkleRoot();
-        }
-        return $this->recentMerkleRoot;
+        $root = $this->recentMerkleRoot ?? $this->fetchRecentMerkleRoot();
+        return $root === Wire::EMPTY ? Wire::FIRST : $root;
     }
 
     /**
@@ -229,26 +331,71 @@ trait PublishTrait
     public function withRecentMerkleRoot(?string $recent): static
     {
         if ($recent !== null) {
-            $prefix = 'pkd-mr-v1:';
-            if (!str_starts_with($recent, $prefix)) {
-                throw new ClientException(
-                    "Invalid Merkle root format: must start with '{$prefix}'"
-                );
-            }
+            Wire::root($recent);
         }
         $this->recentMerkleRoot = $recent;
         return $this;
     }
 
-    public function withServerActorInbox(string $actorInboxUrl): static
+    /**
+     * @throws ClientException
+     */
+    public function withServerActorInbox(string $actorInboxUrl, ?string $serverActor = null): static
     {
-        $this->serverActorInbox = $actorInboxUrl;
+        $inbox = $this->directoryTarget($actorInboxUrl);
+        $this->serverActor = $serverActor === null ? null : $this->directoryTarget($serverActor);
+        $this->serverActorInbox = $inbox;
         return $this;
     }
 
+    /**
+     * Optional: Pin the HPKE public key and ciphersuite.
+     * The client still authenticates the selected directory's advertisement either way.
+     */
     public function withServerHPKE(ServerHPKE $serverHPKE): static
     {
         $this->serverHPKE = $serverHPKE;
         return $this;
+    }
+
+    /**
+     * @throws CertaintyException
+     * @throws ClientException
+     * @throws HPKEException
+     * @throws SodiumException
+     * @throws UnknownState
+     */
+    private function checkEncryptedWrapper(stdClass $wrapper): void
+    {
+        $recipient = $this->fetchServerInfo();
+        $ciphertext = Wire::field($wrapper, 'encrypted-message');
+        if ($recipient->suite !== Wire::field($wrapper, 'hpke-ciphersuite')) {
+            throw new ClientException('Incorrect HPKE suite for the selected directory');
+        }
+        if ($recipient->keyId !== Wire::field($wrapper, 'hpke-key-id')) {
+            throw new ClientException('Incorrect HPKE recipient for the selected directory');
+        }
+        if (!str_starts_with($ciphertext, 'hpke:')) {
+            throw new ClientException('Missing HPKE ciphertext prefix');
+        }
+        // X-Wing encapsulation (1120 bytes) and the Poly1305 tag (16 bytes).
+        if (strlen(Wire::bytes(substr($ciphertext, 5))) < 1136) {
+            throw new ClientException('Truncated HPKE ciphertext');
+        }
+    }
+
+    /**
+     * @psalm-taint-escape ssrf
+     * @throws ClientException
+     */
+    private function directoryTarget(string $url): string
+    {
+        if (!Wire::sameOrigin($this->url, $url)) {
+            throw new ClientException('Unexpected publication target origin');
+        }
+        if (str_contains($url, '#')) {
+            throw new ClientException('Unexpected fragment in publication target');
+        }
+        return $url;
     }
 }

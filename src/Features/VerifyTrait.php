@@ -2,30 +2,44 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Features;
 
-use FediE2EE\PKD\Crypto\Merkle\InclusionProof;
-use FediE2EE\PKD\Crypto\PublicKey;
-use FediE2EE\PKD\Exceptions\ClientException;
-use FediE2EE\PKD\Extensions\ExtensionException;
-use FediE2EE\PKD\Values\AuxData;
-use FediE2EE\PKD\Values\VerifiedAuxData;
-use FediE2EE\PKD\Values\VerifiedPublicKey;
-use ParagonIE\ConstantTime\Base64UrlSafe;
+use Closure;
+use FediE2EE\PKD\Crypto\Merkle\{
+    InclusionProof,
+    Tree
+};
+use FediE2EE\PKD\Exceptions\{
+    ClientException,
+    UnknownState
+};
+use FediE2EE\PKD\Values\{
+    ActiveSet,
+    HistoricalEnrollment,
+    VerifiedAuxData,
+    VerifiedPublicKey
+};
+use FediE2EE\PKD\Verification\{
+    LookupVerifier,
+    Policy,
+    Wire
+};
 use SodiumException;
-use function array_key_exists, is_array, is_int, is_null, is_string, strlen, urlencode;
+use Throwable;
+use function array_is_list, implode, in_array;
 
+/** @api */
 trait VerifyTrait
 {
     use APTrait;
 
     /**
      * Supported hash functions for Merkle proof verification.
-     * Only cryptographically secure hash functions are allowed.
+     * PKD v1 requires SHA-256.
      */
-    private const SUPPORTED_HASH_FUNCTIONS = ['sha256', 'sha384', 'sha512', 'blake2b'];
+    private const SUPPORTED_HASH_FUNCTIONS = ['sha256'];
+
+    private ?Policy $policy = null;
 
     /**
-     * Override me to change the list of supported hash functions.
-     *
      * @return string[]
      */
     public function getSupportedHashFunctions(): array
@@ -49,6 +63,8 @@ trait VerifyTrait
     }
 
     /**
+     * Verify inclusion only. This does not establish that the leaf is active.
+     *
      * @throws ClientException
      * @throws SodiumException
      */
@@ -59,174 +75,41 @@ trait VerifyTrait
         InclusionProof $proof,
         int $treeSize
     ): bool {
-        $this->assertValidHashFunction($hashFunction);
         $rootBytes = $this->decodeMerkleRoot($merkleRoot, $hashFunction);
-
-        // Verify manually following RFC 9162 §2.1.3 since Tree::verifyInclusionProof
-        // requires the full tree which we don't have on the client side.
-        return $this->verifyInclusionProofInternal(
-            $hashFunction,
-            $rootBytes,
-            $merkleLeaf,
-            $proof,
-            $treeSize
-        );
-    }
-
-    /**
-     * @throws SodiumException
-     */
-    protected function verifyInclusionProofInternal(
-        string $hashFunction,
-        string $expectedRoot,
-        string $leaf,
-        InclusionProof $proof,
-        int $treeSize
-    ): bool {
-        if ($proof->index >= $treeSize) {
+        $tree = new Tree();
+        if (!array_is_list($proof->proof)) {
             return false;
         }
-
-        $node = $this->hashWithDomainSeparator($hashFunction, "\x00", $leaf);
-
-        $fn = $proof->index;
-        $sn = $treeSize - 1;
-
-        foreach ($proof->proof as $sibling) {
-            if ($sn === 0) {
-                return false;
-            }
-
-            if (($fn & 1) === 1 || $fn === $sn) {
-                // Node is right child or only child at this level
-                $node = $this->hashWithDomainSeparator(
-                    $hashFunction,
-                    "\x01",
-                    $sibling . $node
-                );
-                while ((($fn & 1) === 0) && $fn !== 0) {
-                    $fn >>= 1;
-                    $sn >>= 1;
-                }
-            } else {
-                // Node is left child
-                $node = $this->hashWithDomainSeparator(
-                    $hashFunction,
-                    "\x01",
-                    $node . $sibling
-                );
-            }
-
-            $fn >>= 1;
-            $sn >>= 1;
-        }
-
-        return $sn === 0 && hash_equals($expectedRoot, $node);
-    }
-
-    /**
-     * @throws SodiumException
-     */
-    private function hashWithDomainSeparator(
-        string $hashFunction,
-        string $prefix,
-        string $data
-    ): string {
-        if ($hashFunction === 'blake2b') {
-            return sodium_crypto_generichash($prefix . $data);
-        }
-        return hash($hashFunction, $prefix . $data, true);
+        return $tree->verifyLeafHash($rootBytes, $tree->hashLeaf($merkleLeaf), $treeSize, $proof);
     }
 
     /**
      * Fetch public keys with Merkle inclusion proof verification.
      *
      * This is the recommended method for fetching public keys as it verifies
-     * that each key is properly included in the PKD's Merkle tree.
+     * that each key is included in the PKD's Merkle tree and active at the verified head.
      *
      * @return VerifiedPublicKey[]
      *
      * @throws ClientException
-     * @throws SodiumException
+     * @throws UnknownState
      */
     public function fetchPublicKeys(string $actor, string $hashFunc = 'sha256'): array
     {
         $this->assertValidHashFunction($hashFunc);
-        $this->ensureHttpClientConfigured();
-        $canonical = $this->canonicalize($actor);
-
-        if (is_null($this->httpClient)) {
-            throw new ClientException('HTTP client not set.');
-        }
-
-        $response = $this->httpClient->get(
-            $this->url . '/api/actor/' . urlencode($canonical) . '/keys?include-proofs=true'
-        );
-
-        if ($response->getStatusCode() !== 200) {
-            throw new ClientException('Could not retrieve public keys.');
-        }
-
-        $this->verifyHttpSignature($response);
-        $body = $this->parseJsonResponse($response, 'fedi-e2ee:v1/api/actor/get-keys');
-        $this->assertKeysExist($body, ['actor-id', 'public-keys', 'merkle-root', 'tree-size']);
-
-        if (!is_string($body['merkle-root'])) {
-            throw new ClientException('Invalid merkle-root format');
-        }
-        if (!is_array($body['public-keys'])) {
-            throw new ClientException('Invalid public-keys format');
-        }
-        if (!is_int($body['tree-size']) && !is_string($body['tree-size'])) {
-            throw new ClientException('Invalid tree-size format');
-        }
-
-        $merkleRoot = $body['merkle-root'];
-        $treeSize = (int) $body['tree-size'];
-        if ($treeSize < 1) {
-            throw new ClientException('Invalid tree-size: must be positive');
-        }
-        $verifiedKeys = [];
-
-        foreach ($body['public-keys'] as $row) {
-            if (!$this->hasRequiredProofFields($row)) {
-                throw new ClientException('Missing inclusion proof fields for public key');
-            }
-            /** @var array{inclusion-proof: array<string>, leaf-index: int, public-key: string, merkle-leaf: string} $row */
-
-            $proof = $this->parseInclusionProof($row);
-            $merkleLeaf = Base64UrlSafe::decodeNoPadding($row['merkle-leaf']);
-
-            if (!$this->verifyInclusionProof($hashFunc, $merkleRoot, $merkleLeaf, $proof, $treeSize)) {
-                throw new ClientException('Inclusion proof verification failed for public key');
-            }
-
-            $pk = PublicKey::fromString($row['public-key']);
-            $meta = $row;
-            unset($meta['public-key'], $meta['inclusion-proof'], $meta['merkle-leaf'], $meta['leaf-index']);
-            $pk->setMetadata($meta);
-
-            $verifiedKeys[] = new VerifiedPublicKey(
-                publicKey: $pk,
-                merkleRoot: $merkleRoot,
-                leafIndex: $row['leaf-index'],
-            );
-        }
-
-        return $verifiedKeys;
+        return $this->lookupPublicKeys($actor)->items;
     }
 
     /**
      * Fetch auxiliary data with Merkle inclusion proof verification.
      *
      * This is the recommended method for fetching auxiliary data as it verifies
-     * that each item is properly included in the PKD's Merkle tree.
+     * that each item is included in the PKD's Merkle tree and active at the verified head.
      *
      * @return VerifiedAuxData[]
      *
      * @throws ClientException
-     * @throws ExtensionException
-     * @throws SodiumException
+     * @throws UnknownState
      */
     public function fetchAuxData(
         string $actor,
@@ -234,185 +117,117 @@ trait VerifyTrait
         string $hashFunc = 'sha256'
     ): array {
         $this->assertValidHashFunction($hashFunc);
-        $typeValidator = $this->registry->lookup($auxDataType);
-        $this->ensureHttpClientConfigured();
-        $canonical = $this->canonicalize($actor);
-
-        if (is_null($this->httpClient)) {
-            throw new ClientException('HTTP client not set.');
-        }
-
-        // Get the list of aux-data registered for this actor
-        $auxDataListResponse = $this->httpClient->get(
-            $this->url . '/api/actor/' . urlencode($canonical) . '/auxiliary?include-proofs=true'
-        );
-        if ($auxDataListResponse->getStatusCode() !== 200) {
-            throw new ClientException('Could not retrieve auxiliary data list.');
-        }
-
-        $this->verifyHttpSignature($auxDataListResponse);
-        $body = $this->parseJsonResponse(
-            $auxDataListResponse,
-            'fedi-e2ee:v1/api/actor/aux-info'
-        );
-        $this->assertKeysExist($body, ['auxiliary', 'merkle-root', 'tree-size']);
-
-        if (!is_string($body['merkle-root'])) {
-            throw new ClientException('Invalid merkle-root format');
-        }
-        if (!is_array($body['auxiliary'])) {
-            throw new ClientException('Invalid auxiliary format');
-        }
-        if (!is_int($body['tree-size']) && !is_string($body['tree-size'])) {
-            throw new ClientException('Invalid tree-size format');
-        }
-
-        $merkleRoot = $body['merkle-root'];
-        $treeSize = (int) $body['tree-size'];
-        if ($treeSize < 1) {
-            throw new ClientException('Invalid tree-size: must be positive');
-        }
-        $filter = $typeValidator->getAuxDataType();
-        $verifiedAuxData = [];
-
-        foreach ($body['auxiliary'] as $row) {
-            // Skip entries that don't match the requested type
-            if (!is_array($row) || !isset($row['aux-type']) || !is_string($row['aux-type'])) {
-                continue;
-            }
-            if ($row['aux-type'] !== $filter) {
-                continue;
-            }
-
-            if (!$this->hasRequiredAuxDataProofFields($row)) {
-                throw new ClientException('Missing inclusion proof fields for auxiliary data');
-            }
-            /**
-             * @var array{
-             *     inclusion-proof: array<string>,
-             *     leaf-index: int,
-             *     aux-id: string,
-             *     aux-type: string,
-             *     aux-data: string,
-             *     actor-id: string,
-             *     merkle-leaf: string
-             * } $row
-             */
-
-            $proof = $this->parseInclusionProof($row);
-            $merkleLeaf = Base64UrlSafe::decodeNoPadding($row['merkle-leaf']);
-
-            if (!$this->verifyInclusionProof($hashFunc, $merkleRoot, $merkleLeaf, $proof, $treeSize)) {
-                throw new ClientException('Inclusion proof verification failed for auxiliary data');
-            }
-
-            if (!$typeValidator->isValid($row['aux-data'])) {
-                continue;
-            }
-
-            $auxData = new AuxData(
-                type: $row['aux-type'],
-                data: $row['aux-data'],
-                id: $row['aux-id'],
-                actor: $row['actor-id'],
-            );
-
-            $verifiedAuxData[] = new VerifiedAuxData(
-                auxData: $auxData,
-                merkleRoot: $merkleRoot,
-                leafIndex: $row['leaf-index'],
-            );
-        }
-
-        return $verifiedAuxData;
-    }
-
-    /**
-     * Check if a row has all required fields for public key proof verification.
-     *
-     * @param mixed $row
-     */
-    protected function hasRequiredProofFields(mixed $row): bool
-    {
-        if (!is_array($row)) {
-            return false;
-        }
-
-        return array_key_exists('public-key', $row)
-            && array_key_exists('inclusion-proof', $row)
-            && array_key_exists('merkle-leaf', $row)
-            && array_key_exists('leaf-index', $row)
-            && is_array($row['inclusion-proof'])
-            && is_int($row['leaf-index']);
-    }
-
-    /**
-     * Check if a row has all required fields for aux-data proof verification.
-     *
-     * @param mixed $row
-     */
-    protected function hasRequiredAuxDataProofFields(mixed $row): bool
-    {
-        if (!is_array($row)) {
-            return false;
-        }
-
-        return array_key_exists('aux-id', $row)
-            && array_key_exists('aux-type', $row)
-            && array_key_exists('aux-data', $row)
-            && array_key_exists('actor-id', $row)
-            && array_key_exists('inclusion-proof', $row)
-            && array_key_exists('merkle-leaf', $row)
-            && array_key_exists('leaf-index', $row)
-            && is_array($row['inclusion-proof'])
-            && is_int($row['leaf-index']);
-    }
-
-    /**
-     * Parse an inclusion proof from a response row.
-     *
-     * @param array{inclusion-proof: array<string>, leaf-index: int, ...} $row
-     */
-    protected function parseInclusionProof(array $row): InclusionProof
-    {
-        $proofNodes = [];
-        foreach ($row['inclusion-proof'] as $node) {
-            $proofNodes[] = Base64UrlSafe::decodeNoPadding($node);
-        }
-
-        return new InclusionProof(
-            index: $row['leaf-index'],
-            proof: $proofNodes
-        );
+        return $this->lookupAuxData($actor, $auxDataType)->items;
     }
 
     /**
      * Decode a Merkle root from its prefixed format.
      *
      * @throws ClientException If the format is invalid
-     * Supported $hashFunction 'sha256', 'sha384', 'sha512', 'blake2b'
      */
     public function decodeMerkleRoot(string $merkleRoot, string $hashFunction): string
     {
-        $prefix = 'pkd-mr-v1:';
-        if (!str_starts_with($merkleRoot, $prefix)) {
-            throw new ClientException('Invalid Merkle root format: missing prefix');
+        $this->assertValidHashFunction($hashFunction);
+        return Wire::root($merkleRoot);
+    }
+
+    /**
+     * @throws ClientException
+     */
+    public function withVerification(Policy $policy): static
+    {
+        if ($this->url !== $policy->logUrl) {
+            throw new ClientException('Verification policy belongs to a different directory');
         }
+        $this->policy = $policy;
+        return $this;
+    }
 
-        $encoded = substr($merkleRoot, strlen($prefix));
-        $decoded = Base64UrlSafe::decodeNoPadding($encoded);
-
-        $expectedByteLen = match ($hashFunction) {
-            'blake2b', 'sha256' => 32,
-            'sha384' => 48,
-            'sha512' => 64,
-            default => throw new ClientException("Hash function not in allow list"),
-        };
-
-        if (strlen($decoded) < $expectedByteLen) {
-            throw new ClientException("decodeMerkleRoot: Invalid Merkle root format. Expected a minimum of {$expectedByteLen} bytes for {$hashFunction} - Got {$decoded}");
+    /**
+     * @template T
+     * @param Closure(LookupVerifier): T $operation
+     * @return T
+     *
+     * @throws ClientException
+     * @throws UnknownState
+     */
+    private function verified(Closure $operation): mixed
+    {
+        $policy = $this->policy;
+        if (!$policy) {
+            throw new UnknownState('Verified reads require a directory verification policy');
         }
+        try {
+            $this->ensureHttpClientConfigured();
+            return $operation(new LookupVerifier($policy, $this->registry, $this->api(...)));
+        } catch (ClientException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            throw new ClientException('Lookup verification failed: ' . $e->getMessage(), 0, $e);
+        }
+    }
 
-        return $decoded;
+    /**
+     * @api
+     * @return ActiveSet<VerifiedPublicKey>
+     *
+     * @throws ClientException
+     * @throws UnknownState
+     */
+    public function lookupPublicKeys(string $actor): ActiveSet
+    {
+        return $this->verified(fn (LookupVerifier $v) => $v->lookup($this->canonicalize($actor), false));
+    }
+
+    /**
+     * @return ActiveSet<VerifiedAuxData>
+     *
+     * @throws ClientException
+     * @throws UnknownState
+     */
+    public function lookupAuxData(string $actor, ?string $auxDataType = null): ActiveSet
+    {
+        return $this->verified(fn (LookupVerifier $v) => $v->lookup(
+            $this->canonicalize($actor),
+            true,
+            $auxDataType === null ? null : $this->registry->lookup($auxDataType)->getAuxDataType()
+        ));
+    }
+
+    /**
+     * @throws ClientException
+     * @throws UnknownState
+     */
+    public function fetchPublicKeyByID(string $actor, string $keyId): VerifiedPublicKey
+    {
+        return $this->verified(fn (LookupVerifier $v) => $v->lookup(
+            $this->canonicalize($actor),
+            aux: false,
+            id: $keyId
+        )->items[0]);
+    }
+
+    /**
+     * @throws ClientException
+     * @throws UnknownState
+     */
+    public function fetchAuxDataByID(string $actor, string $auxDataTypeID): VerifiedAuxData
+    {
+        return $this->verified(fn (LookupVerifier $v) => $v->lookup(
+            $this->canonicalize($actor),
+            aux: true,
+            id: $auxDataTypeID
+        )->items[0]);
+    }
+
+    /**
+     * @api
+     *
+     * @throws ClientException
+     * @throws UnknownState
+     */
+    public function fetchEnrollment(string $recordRoot): HistoricalEnrollment
+    {
+        return $this->verified(fn (LookupVerifier $v) => $v->enrollment($recordRoot));
     }
 }

@@ -2,20 +2,23 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Tests;
 
-use FediE2EE\PKD\Crypto\Exceptions\CryptoException;
-use FediE2EE\PKD\Crypto\Merkle\Tree;
-use FediE2EE\PKD\Crypto\SecretKey;
+use FediE2EE\PKD\Crypto\{
+    Merkle\Tree,
+    SecretKey
+};
 use FediE2EE\PKD\Exceptions\ClientException;
 use FediE2EE\PKD\Extensions\Registry;
 use FediE2EE\PKD\ReadOnlyClient;
 use GuzzleHttp\Client as HttpClient;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
-use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\{
+    CoversClass,
+    DataProvider,
+    Group
+};
 use PHPUnit\Framework\TestCase;
-use SodiumException;
+use Throwable;
 
 #[CoversClass(ReadOnlyClient::class)]
 #[Group('unit')]
@@ -29,8 +32,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testConstructorWithMinimalArguments(): void
     {
@@ -43,8 +45,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testConstructorWithRegistry(): void
     {
@@ -58,8 +59,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testConstructorWithNullRegistry(): void
     {
@@ -72,8 +72,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testMethodsExist(): void
     {
@@ -92,8 +91,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testSetHttpClient(): void
     {
@@ -108,8 +106,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testDoesNotHaveWriteMethods(): void
     {
@@ -135,9 +132,7 @@ class ReadOnlyClientTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws SodiumException
+     * @throws Throwable
      */
     #[DataProvider("merkleRootProvider")]
     public function testDecodeMerkleRoot(string $hashFunc, int $zeroes): void
@@ -146,6 +141,9 @@ class ReadOnlyClientTest extends TestCase
         $serverPk = $sk->getPublicKey();
         $client = new ReadOnlyClient('http://pkd.test', $serverPk);
         $encoded = (new Tree([], $hashFunc))->getEncodedRoot();
+        if ($hashFunc !== 'sha256') {
+            $this->expectException(ClientException::class);
+        }
         $out = $client->decodeMerkleRoot($encoded, $hashFunc);
         $this->assertSame($zeroes, strlen($out));
     }

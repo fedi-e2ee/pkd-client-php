@@ -14,17 +14,5 @@
     <issueHandlers>
         <PossiblyUnusedProperty errorLevel="info" />
         <PossiblyUnusedMethod errorLevel="info" />
-        <!-- assertSecretKeySet() validates at runtime, docblock declares the post-condition -->
-        <RedundantConditionGivenDocblockType>
-            <errorLevel type="suppress">
-                <file name="src/Features/ProtocolTrait.php" />
-            </errorLevel>
-        </RedundantConditionGivenDocblockType>
-        <!-- VerifyTrait validates row structure with hasRequiredProofFields before use -->
-        <MixedAssignment>
-            <errorLevel type="suppress">
-                <file name="src/Features/VerifyTrait.php" />
-            </errorLevel>
-        </MixedAssignment>
     </issueHandlers>
 </psalm>

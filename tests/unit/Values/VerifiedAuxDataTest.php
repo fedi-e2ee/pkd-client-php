@@ -28,6 +28,11 @@ class VerifiedAuxDataTest extends TestCase
             auxData: $auxData,
             merkleRoot: $merkleRoot,
             leafIndex: $leafIndex,
+            actor: 'https://example.com/users/alice',
+            logUrl: 'https://pkd.test',
+            treeSize: 50,
+            recordRoot: 'pkd-mr-v1:test-root',
+            enrolledBy: 'https://example.com/users/alice',
         );
 
         $this->assertSame($auxData, $verified->auxData);
@@ -48,6 +53,11 @@ class VerifiedAuxDataTest extends TestCase
             auxData: $auxData,
             merkleRoot: 'pkd-mr-v1:root',
             leafIndex: 3,
+            actor: 'https://example.com/users/alice',
+            logUrl: 'https://pkd.test',
+            treeSize: 50,
+            recordRoot: 'pkd-mr-v1:test-root',
+            enrolledBy: 'https://example.com/users/alice',
         );
 
         $this->assertSame('my-type', $verified->auxData->type);

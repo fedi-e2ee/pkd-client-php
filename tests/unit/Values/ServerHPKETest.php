@@ -3,17 +3,17 @@ declare(strict_types=1);
 namespace FediE2EE\PKD\Tests\Values;
 
 use FediE2EE\PKD\Values\ServerHPKE;
-use ParagonIE\HPKE\AEAD\ChaCha20Poly1305;
-use ParagonIE\HPKE\Hash;
-use ParagonIE\HPKE\HPKE;
-use ParagonIE\HPKE\KDF\HKDF;
-use ParagonIE\HPKE\KEM\DHKEM\Curve;
-use ParagonIE\HPKE\KEM\DHKEM\EncapsKey;
-use ParagonIE\HPKE\KEM\DiffieHellmanKEM;
-use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\Group;
+use ParagonIE\HPKE\{
+    Factory,
+    HPKE,
+    KEM\PQKEM\EncapsKey
+};
+use PHPUnit\Framework\Attributes\{
+    CoversClass,
+    Group
+};
 use PHPUnit\Framework\TestCase;
-use function random_bytes;
+use Throwable;
 
 #[CoversClass(ServerHPKE::class)]
 #[Group('unit')]
@@ -21,19 +21,17 @@ class ServerHPKETest extends TestCase
 {
     private function createHpke(): HPKE
     {
-        $kdf = new HKDF(Hash::Sha256);
-        $kem = new DiffieHellmanKEM(Curve::X25519, $kdf);
-        return new HPKE($kem, $kdf, new ChaCha20Poly1305());
+        return Factory::xwing_hkdf_sha256_chacha20poly1305();
     }
 
     private function createEncapsKey(): EncapsKey
     {
-        // Generate a valid X25519 public key (32 bytes)
-        $keyPair = sodium_crypto_box_keypair();
-        $publicKey = sodium_crypto_box_publickey($keyPair);
-        return new EncapsKey(Curve::X25519, $publicKey);
+        return $this->createHpke()->kem->generateKeys()[1];
     }
 
+    /**
+     * @throws Throwable
+     */
     public function testConstructorSetsProperties(): void
     {
         $hpke = $this->createHpke();
@@ -45,6 +43,9 @@ class ServerHPKETest extends TestCase
         $this->assertSame($encapsKey, $serverHpke->encapsKey);
     }
 
+    /**
+     * @throws Throwable
+     */
     public function testReadonlyProperties(): void
     {
         $hpke = $this->createHpke();

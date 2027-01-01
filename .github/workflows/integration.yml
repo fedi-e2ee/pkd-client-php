@@ -11,23 +11,23 @@ permissions:
 
 jobs:
   integration-tests:
-    name: Integration Tests with PHP ${{ matrix.php-versions }}
+    name: Integration Tests with PHP 8.4
     runs-on: ubuntu-latest
 
     services:
       redis:
-        image: redis:7
+        image: redis:7@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
         ports:
           - 127.0.0.1:6379:6379
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@db91e1a0e48e84637d325a7ee4d2677e146ceec4  # v2.36.0
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a  # 2.41.0
         with:
           php-version: '8.4'
           extensions: mbstring, intl, pdo_sqlite, sodium
@@ -47,14 +47,12 @@ jobs:
           cd mini-fedi-server
           composer install --no-progress --prefer-dist
           sqlite3 config/database.sqlite < sql/sqlite/mini-fedi.sql
-          # Use localhost for hostname to satisfy domain validation in Params.php
-          echo '{"debug":true,"domain":"localhost","hostname":"localhost"}' > config/vars.json
+          echo '{"debug":true,"domain":"localhost","hostname":"127.0.0.1:65233"}' > config/vars.json
           mkdir -p config/local
           # Use local config to fix database path (relative to the config/local dir)
           cat > config/local/database.php << 'EOF'
           <?php
           use ParagonIE\EasyDB\EasyDBCache;
-          use PDO;
           return new EasyDBCache(new PDO('sqlite:' . __DIR__ . '/../database.sqlite'));
           EOF
 
@@ -67,7 +65,6 @@ jobs:
           cat > config/local/database.php << 'EOF'
           <?php
           use ParagonIE\EasyDB\EasyDBCache;
-          use PDO;
           return new EasyDBCache(new PDO('sqlite:' . __DIR__ . '/../integration-test.db'));
           EOF
           # Configure local params with localhost
@@ -83,9 +80,12 @@ jobs:
               httpCacheTtl: 15,
           );
           EOF
-          # Patch server bugs for persistent PHP processes (php -S)
-          sed -i 's/require_once/require/g' autoload.php
-          find config -name "*.php" -exec sed -i 's/require_once/require/g' {} +
+          # Composer loads the server configuration. Load it before the entry point.
+          cat > router.php << 'EOF'
+          <?php
+          require __DIR__ . '/vendor/autoload.php';
+          require __DIR__ . '/public/index.php';
+          EOF
 
           # Initialize database
           php cmd/init-database.php
@@ -93,30 +93,22 @@ jobs:
       - name: Start mini-fedi-server
         run: |
           cd mini-fedi-server
-          php -S localhost:65233 -t public public/index.php > /tmp/mini-fedi.log 2>&1 &
+          php -S 127.0.0.1:65233 -t public public/index.php > /tmp/mini-fedi.log 2>&1 &
 
       - name: Start pkd-server-php
         run: |
           cd pkd-server-php
-          php -S localhost:65234 -t public public/index.php > /tmp/pkd-server.log 2>&1 &
+          php -S 127.0.0.1:65234 -t public router.php > /tmp/pkd-server.log 2>&1 &
 
       - name: Wait for servers to be ready
         run: |
-          echo "Waiting for mini-fedi-server..."
-          for i in {1..20}; do
-            curl -s http://localhost:65233 > /dev/null && break
-            sleep 1
-          done
-          echo "Waiting for pkd-server-php..."
-          for i in {1..20}; do
-            curl -s http://localhost:65234 > /dev/null && break
-            sleep 1
-          done
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null \
+            'http://127.0.0.1:65233/.well-known/webfinger?resource=acct:test@127.0.0.1:65233'
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null \
+            -H 'Host: localhost' http://127.0.0.1:65234/api/history
 
       - name: Run Integration Tests
-        env:
-          PKD_SERVER_URL: http://localhost:65234
-        run: ./vendor/bin/phpunit tests/integration
+        run: ./vendor/bin/phpunit --fail-on-skipped tests/integration
 
       - name: Cat mini-fedi-server logs on failure
         if: failure()

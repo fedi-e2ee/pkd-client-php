@@ -21,8 +21,9 @@
   },
   "require": {
     "ext-curl": "*",
-    "php": "^8.2",
-    "fedi-e2ee/pkd-crypto": "^0.43|^1",
+    "ext-filter": "*",
+    "php": "^8.3",
+    "fedi-e2ee/pkd-crypto": "^0.45|^1",
     "fedi-e2ee/pkd-extensions": "^0|^1",
     "guzzlehttp/guzzle": "^7",
     "paragonie/sodium_compat": "^1|^2"
@@ -31,8 +32,8 @@
     "paragonie/easydb": "^3",
     "phpunit/phpunit": "^8|^9|^10|^11|^12",
     "soatok/code-style": ">= 0",
-    "soatok/mini-fedi-server": "^0.3",
-    "vimeo/psalm": "^6",
+    "soatok/mini-fedi-server": "^0.5|^1",
+    "vimeo/psalm": "^7",
     "phpstan/phpstan": "^2.1"
   },
   "config": {

@@ -2,30 +2,65 @@
 declare(strict_types=1);
 namespace FediE2EE\PKD\Tests\Features;
 
-use FediE2EE\PKD\Crypto\Exceptions\CryptoException;
-use FediE2EE\PKD\Crypto\Exceptions\NotImplementedException;
-use FediE2EE\PKD\Crypto\Merkle\InclusionProof;
-use FediE2EE\PKD\Crypto\Merkle\Tree;
-use FediE2EE\PKD\Crypto\SecretKey;
-use FediE2EE\PKD\Exceptions\ClientException;
-use FediE2EE\PKD\Extensions\ExtensionException;
-use FediE2EE\PKD\Extensions\ExtensionInterface;
-use FediE2EE\PKD\Extensions\Registry;
+use FediE2EE\PKD\Crypto\{
+    HttpSignature,
+    SecretKey
+};
+use FediE2EE\PKD\Crypto\Merkle\{
+    InclusionProof,
+    Tree
+};
+use FediE2EE\PKD\Exceptions\{
+    ClientException,
+    UnknownState
+};
+use FediE2EE\PKD\Extensions\{
+    ExtensionInterface,
+    Registry
+};
 use FediE2EE\PKD\ReadOnlyClient;
-use FediE2EE\PKD\Tests\TestHelper;
-use FediE2EE\PKD\Values\AuxData;
-use FediE2EE\PKD\Values\VerifiedAuxData;
-use FediE2EE\PKD\Values\VerifiedPublicKey;
-use GuzzleHttp\Client as HttpClient;
-use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\HandlerStack;
+use FediE2EE\PKD\Tests\{
+    Directory,
+    TestHelper
+};
+use FediE2EE\PKD\Values\{
+    AuxData,
+    VerifiedAuxData,
+    VerifiedPublicKey
+};
+use FediE2EE\PKD\Verification\{
+    Head,
+    Policy,
+    Wire
+};
+use GuzzleHttp\{
+    Client as HttpClient,
+    Handler\MockHandler,
+    HandlerStack,
+    Psr7\Utils
+};
 use ParagonIE\ConstantTime\Base64UrlSafe;
-use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\{
+    CoversClass,
+    DataProvider,
+    Group
+};
 use PHPUnit\Framework\TestCase;
-use Random\RandomException;
-use SodiumException;
+use Throwable;
+use function array_merge,
+    array_slice,
+    ceil,
+    hash,
+    intdiv,
+    json_encode,
+    key,
+    random_bytes,
+    rtrim,
+    str_repeat,
+    strlen,
+    strtolower,
+    substr,
+    time;
 
 #[CoversClass(ReadOnlyClient::class)]
 #[CoversClass(VerifiedAuxData::class)]
@@ -36,6 +71,9 @@ class VerifyTraitTest extends TestCase
 {
     private SecretKey $serverKey;
 
+    /**
+     * @throws Throwable
+     */
     protected function setUp(): void
     {
         $this->serverKey = SecretKey::generate();
@@ -49,10 +87,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithValidProof(): void
     {
@@ -80,10 +115,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithInvalidLeaf(): void
     {
@@ -111,11 +143,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws RandomException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithInvalidRoot(): void
     {
@@ -143,9 +171,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithIndexOutOfBounds(): void
     {
@@ -171,10 +197,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithIndexAtBoundary(): void
     {
@@ -209,10 +232,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofNonPowerOfTwoSizes(): void
     {
@@ -248,10 +268,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithExtraSiblings(): void
     {
@@ -280,10 +297,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithTruncatedProof(): void
     {
@@ -310,10 +324,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithEmptyProofNodes(): void
     {
@@ -337,10 +348,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testDecodeMerkleRootThrowsOnMissingPrefix(): void
     {
@@ -355,16 +363,13 @@ class VerifyTraitTest extends TestCase
         $invalidRoot = Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid Merkle root format: missing prefix');
+        $this->expectExceptionMessage('Invalid Merkle root format');
 
         $client->verifyInclusionProof('sha256', $invalidRoot, 'leaf1', $proof, $tree->getSize());
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testDecodeMerkleRootThrowsOnInvalidLength(): void
     {
@@ -379,15 +384,13 @@ class VerifyTraitTest extends TestCase
         $invalidRoot = 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 16));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('decodeMerkleRoot: Invalid Merkle root format. Expected a minimum of 32 bytes for sha256');
+        $this->expectExceptionMessage('Invalid Merkle root format');
 
         $client->verifyInclusionProof('sha256', $invalidRoot, 'leaf1', $proof, $tree->getSize());
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysRejectsInvalidHashFunction(): void
     {
@@ -409,10 +412,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithSingleLeaf(): void
     {
@@ -437,10 +437,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithLargeTree(): void
     {
@@ -483,10 +480,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithSha384(): void
     {
@@ -499,22 +493,17 @@ class VerifyTraitTest extends TestCase
 
         foreach ($leaves as $leaf) {
             $proof = $tree->getInclusionProof($leaf);
-            $result = $client->verifyInclusionProof(
-                'sha384',
-                $merkleRoot,
-                $leaf,
-                $proof,
-                $tree->getSize()
-            );
-            $this->assertTrue($result, "Proof failed for {$leaf} with sha384");
+            try {
+                $client->verifyInclusionProof('sha384', $merkleRoot, $leaf, $proof, $tree->getSize());
+                $this->fail('Accepted a non-v1 proof');
+            } catch (ClientException $e) {
+                $this->assertStringContainsString('Unsupported hash function', $e->getMessage());
+            }
         }
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithSha512(): void
     {
@@ -527,22 +516,17 @@ class VerifyTraitTest extends TestCase
 
         foreach ($leaves as $leaf) {
             $proof = $tree->getInclusionProof($leaf);
-            $result = $client->verifyInclusionProof(
-                'sha512',
-                $merkleRoot,
-                $leaf,
-                $proof,
-                $tree->getSize()
-            );
-            $this->assertTrue($result, "Proof failed for {$leaf} with sha512");
+            try {
+                $client->verifyInclusionProof('sha512', $merkleRoot, $leaf, $proof, $tree->getSize());
+                $this->fail('Accepted a non-v1 proof');
+            } catch (ClientException $e) {
+                $this->assertStringContainsString('Unsupported hash function', $e->getMessage());
+            }
         }
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofWithBlake2b(): void
     {
@@ -555,22 +539,17 @@ class VerifyTraitTest extends TestCase
 
         foreach ($leaves as $leaf) {
             $proof = $tree->getInclusionProof($leaf);
-            $result = $client->verifyInclusionProof(
-                'blake2b',
-                $merkleRoot,
-                $leaf,
-                $proof,
-                $tree->getSize()
-            );
-            $this->assertTrue($result, "Proof failed for {$leaf} with blake2b");
+            try {
+                $client->verifyInclusionProof('blake2b', $merkleRoot, $leaf, $proof, $tree->getSize());
+                $this->fail('Accepted a non-v1 proof');
+            } catch (ClientException $e) {
+                $this->assertStringContainsString('Unsupported hash function', $e->getMessage());
+            }
         }
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofRejectsWrongHashFunction(): void
     {
@@ -583,22 +562,19 @@ class VerifyTraitTest extends TestCase
         $merkleRoot = $tree->getEncodedRoot();
         $proof = $tree->getInclusionProof('leaf1');
 
-        // Verify with sha256 - should fail because hashes won't match
-        $result = $client->verifyInclusionProof(
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Invalid Merkle root format');
+        $client->verifyInclusionProof(
             'sha256',
             $merkleRoot,
             'leaf1',
             $proof,
             $tree->getSize()
         );
-        $this->assertFalse($result, 'Incorrect hash function yet the result was accepted!');
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testVerifyInclusionProofSha384NonPowerOfTwo(): void
     {
@@ -612,65 +588,71 @@ class VerifyTraitTest extends TestCase
 
         foreach ($leaves as $leaf) {
             $proof = $tree->getInclusionProof($leaf);
-            $result = $client->verifyInclusionProof(
-                'sha384',
-                $merkleRoot,
-                $leaf,
-                $proof,
-                $tree->getSize()
-            );
-            $this->assertTrue($result, "Proof failed for '{$leaf}' with sha384, 5-leaf tree");
+            try {
+                $client->verifyInclusionProof('sha384', $merkleRoot, $leaf, $proof, $tree->getSize());
+                $this->fail('Accepted a non-v1 proof');
+            } catch (ClientException $e) {
+                $this->assertStringContainsString('Unsupported hash function', $e->getMessage());
+            }
         }
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAndVerifyPublicKeysThrowsOnMissingProofFields(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
+
+        $actorUrl = 'https://example.com/users/alice';
+
+        $directory->add(actor: $actorUrl);
+        $tree = $directory->tree;
+        $merkleRoot = $tree->getEncodedRoot();
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
             'example.com',
-            'https://example.com/users/alice'
+            $actorUrl
         );
 
-        // Response missing required proof fields
+        $row = $directory->key(0);
+        unset($row['inclusion-proof']);
+
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
-                'actor-id' => 'https://example.com/users/alice',
-                'public-keys' => [
-                    ['public-key' => 'ed25519:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32))]
-                    // Missing: inclusion-proof, merkle-leaf, leaf-index
-                ],
-                'merkle-root' => 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
-                'tree-size' => 1
+                'actor-id' => $actorUrl,
+                'public-keys' => [$row],
+                'merkle-root' => $merkleRoot,
+                'tree-size' => (string) $tree->getSize(),
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $keysResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $keysResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Missing inclusion proof fields');
+        $this->expectExceptionMessage('Expected an inclusion proof array');
 
         $client->fetchPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAndVerifyAuxDataWithValidProof(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         // Register test extension
         $testExtension = new class() implements ExtensionInterface {
@@ -691,16 +673,19 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
-        // Build a tree with aux-data leaves
-        $auxLeaf = 'aux-data-leaf-content';
-        $leaves = [$auxLeaf, 'other-leaf'];
-        $tree = new Tree($leaves, 'sha256');
+        $directory->add(actor: $actorUrl);
+        $directory->append('AddAuxData', [
+            'actor' => $actorUrl,
+            'aux-type' => 'test-type',
+            'aux-data' => 'test-payload',
+        ]);
+        $tree = $directory->tree;
         $merkleRoot = $tree->getEncodedRoot();
-        $proof = $tree->getInclusionProof($auxLeaf);
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
@@ -708,26 +693,25 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
+        $row = $directory->aux(1) + [
+            'aux-data' => 'test-payload',
+            'actor-id' => $actorUrl,
+        ];
+
         $auxInfoResponse = TestHelper::createAuxInfoWithProofsResponse(
-            $this->serverKey,
+            $directory->http,
             $actorUrl,
-            [[
-                'aux-id' => 'aux-001',
-                'aux-type' => 'test-type',
-                'aux-data' => 'test-payload',
-                'actor-id' => $actorUrl,
-                'inclusion-proof' => array_map(
-                    fn ($node) => Base64UrlSafe::encodeUnpadded($node),
-                    $proof->proof
-                ),
-                'merkle-leaf' => Base64UrlSafe::encodeUnpadded($auxLeaf),
-                'leaf-index' => $proof->index
-            ]],
+            [$row],
             $merkleRoot,
             $tree->getSize()
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $auxInfoResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $result = $client->fetchAuxData('alice@example.com', 'test-type');
 
@@ -736,16 +720,16 @@ class VerifyTraitTest extends TestCase
         $this->assertSame('test-payload', $result[0]->auxData->data);
         $this->assertSame('test-type', $result[0]->auxData->type);
         $this->assertSame($merkleRoot, $result[0]->merkleRoot);
+        $this->assertSame($result[0]->recordRoot, $result[0]->merkleRoot);
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAndVerifyAuxDataThrowsOnMissingProofFields(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -765,9 +749,19 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
+
+        $directory->add(actor: $actorUrl);
+        $directory->append('AddAuxData', [
+            'actor' => $actorUrl,
+            'aux-type' => 'test-type',
+            'aux-data' => 'test-payload',
+        ]);
+        $tree = $directory->tree;
+        $merkleRoot = $tree->getEncodedRoot();
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
@@ -775,116 +769,113 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
-        // Response missing required proof fields
-        $auxInfoResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
-            [
-                'actor-id' => $actorUrl,
-                'auxiliary' => [[
-                    'aux-id' => 'aux-001',
-                    'aux-type' => 'test-type',
-                    'aux-data' => 'test-payload',
-                    'actor-id' => $actorUrl
-                    // Missing: inclusion-proof, merkle-leaf, leaf-index
-                ]],
-                'merkle-root' => 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
-                'tree-size' => 1
-            ],
-            'fedi-e2ee:v1/api/actor/aux-info'
-        );
-
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
-
-        $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Missing inclusion proof fields for auxiliary data');
-
-        $client->fetchAuxData('alice@example.com', 'test-type');
-    }
-
-    /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws RandomException
-     * @throws SodiumException
-     */
-    public function testFetchAndVerifyAuxDataThrowsOnInvalidProof(): void
-    {
-        $serverPk = $this->serverKey->getPublicKey();
-
-        $testExtension = new class() implements ExtensionInterface {
-            public function getAuxDataType(): string
-            {
-                return 'test-type';
-            }
-
-            public function getRejectionReason(): string
-            {
-                return 'Invalid';
-            }
-
-            public function isValid(string $auxData): bool
-            {
-                return true;
-            }
-        };
-        $registry = new Registry();
-        $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
-
-        $actorUrl = 'https://example.com/users/alice';
-
-        // Build a tree
-        $auxLeaf = 'aux-data-leaf-content';
-        $leaves = [$auxLeaf, 'other-leaf'];
-        $tree = new Tree($leaves, 'sha256');
-        $proof = $tree->getInclusionProof($auxLeaf);
-
-        // Use wrong merkle root
-        $wrongRoot = 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(random_bytes(32));
-
-        $webFingerResponse = TestHelper::createWebFingerResponse(
-            'alice',
-            'example.com',
-            $actorUrl
-        );
+        $row = $directory->aux(1) + [
+            'aux-data' => 'test-payload',
+            'actor-id' => $actorUrl,
+        ];
+        unset($row['inclusion-proof']);
 
         $auxInfoResponse = TestHelper::createAuxInfoWithProofsResponse(
-            $this->serverKey,
+            $directory->http,
             $actorUrl,
-            [[
-                'aux-id' => 'aux-001',
-                'aux-type' => 'test-type',
-                'aux-data' => 'test-payload',
-                'actor-id' => $actorUrl,
-                'inclusion-proof' => array_map(
-                    fn ($node) => Base64UrlSafe::encodeUnpadded($node),
-                    $proof->proof
-                ),
-                'merkle-leaf' => Base64UrlSafe::encodeUnpadded($auxLeaf),
-                'leaf-index' => $proof->index
-            ]],
-            $wrongRoot,
+            [$row],
+            $merkleRoot,
             $tree->getSize()
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $auxInfoResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Inclusion proof verification failed for auxiliary data');
+        $this->expectExceptionMessage('Expected an inclusion proof array');
 
         $client->fetchAuxData('alice@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
+     */
+    public function testFetchAndVerifyAuxDataThrowsOnInvalidProof(): void
+    {
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+
+        $testExtension = new class() implements ExtensionInterface {
+            public function getAuxDataType(): string
+            {
+                return 'test-type';
+            }
+
+            public function getRejectionReason(): string
+            {
+                return 'Invalid';
+            }
+
+            public function isValid(string $auxData): bool
+            {
+                return true;
+            }
+        };
+        $registry = new Registry();
+        $registry->addAuxDataType($testExtension);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
+
+        $actorUrl = 'https://example.com/users/alice';
+
+        $directory->add(actor: $actorUrl);
+        $directory->append('AddAuxData', [
+            'actor' => $actorUrl,
+            'aux-type' => 'test-type',
+            'aux-data' => 'test-payload',
+        ]);
+        $tree = $directory->tree;
+        $merkleRoot = $tree->getEncodedRoot();
+
+        $webFingerResponse = TestHelper::createWebFingerResponse(
+            'alice',
+            'example.com',
+            $actorUrl
+        );
+
+        $row = $directory->aux(1) + [
+            'aux-data' => 'test-payload',
+            'actor-id' => $actorUrl,
+        ];
+        $row['inclusion-proof'] = [Base64UrlSafe::encodeUnpadded(random_bytes(32))];
+
+        $auxInfoResponse = TestHelper::createAuxInfoWithProofsResponse(
+            $directory->http,
+            $actorUrl,
+            [$row],
+            $merkleRoot,
+            $tree->getSize()
+        );
+
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $auxInfoResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
+
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Inclusion proof verification failed');
+
+        $client->fetchAuxData('alice@example.com', 'test-type');
+    }
+
+    /**
+     * @throws Throwable
      */
     public function testFetchAndVerifyAuxDataFiltersOnType(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -904,18 +895,24 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
-        // Build tree with multiple leaves
-        $wantedLeaf = 'wanted-leaf-content';
-        $otherLeaf = 'other-leaf-content';
-        $leaves = [$wantedLeaf, $otherLeaf];
-        $tree = new Tree($leaves, 'sha256');
+        $directory->add(actor: $actorUrl);
+        $directory->append('AddAuxData', [
+            'actor' => $actorUrl,
+            'aux-type' => 'wanted-type',
+            'aux-data' => 'wanted-payload',
+        ]);
+        $directory->append('AddAuxData', [
+            'actor' => $actorUrl,
+            'aux-type' => 'age-v1',
+            'aux-data' => Directory::AGE,
+        ]);
+        $tree = $directory->tree;
         $merkleRoot = $tree->getEncodedRoot();
-        $wantedProof = $tree->getInclusionProof($wantedLeaf);
-        $otherProof = $tree->getInclusionProof($otherLeaf);
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
@@ -923,40 +920,25 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
+        $row = $directory->aux(1) + [
+            'aux-data' => 'wanted-payload',
+            'actor-id' => $actorUrl,
+        ];
+
         $auxInfoResponse = TestHelper::createAuxInfoWithProofsResponse(
-            $this->serverKey,
+            $directory->http,
             $actorUrl,
-            [
-                [
-                    'aux-id' => 'aux-001',
-                    'aux-type' => 'wanted-type',
-                    'aux-data' => 'wanted-payload',
-                    'actor-id' => $actorUrl,
-                    'inclusion-proof' => array_map(
-                        fn ($node) => Base64UrlSafe::encodeUnpadded($node),
-                        $wantedProof->proof
-                    ),
-                    'merkle-leaf' => Base64UrlSafe::encodeUnpadded($wantedLeaf),
-                    'leaf-index' => $wantedProof->index
-                ],
-                [
-                    'aux-id' => 'aux-002',
-                    'aux-type' => 'other-type',
-                    'aux-data' => 'other-payload',
-                    'actor-id' => $actorUrl,
-                    'inclusion-proof' => array_map(
-                        fn ($node) => Base64UrlSafe::encodeUnpadded($node),
-                        $otherProof->proof
-                    ),
-                    'merkle-leaf' => Base64UrlSafe::encodeUnpadded($otherLeaf),
-                    'leaf-index' => $otherProof->index
-                ]
-            ],
+            [$directory->aux(2), $row],
             $merkleRoot,
             $tree->getSize()
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $auxInfoResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $result = $client->fetchAuxData('alice@example.com', 'wanted-type');
 
@@ -967,14 +949,12 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAndVerifyAuxDataWithMultipleValidEntries(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -994,16 +974,21 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
-        // Build tree with multiple leaves
-        $leaf1 = 'leaf-content-1';
-        $leaf2 = 'leaf-content-2';
-        $leaf3 = 'leaf-content-3';
-        $leaves = [$leaf1, $leaf2, $leaf3];
-        $tree = new Tree($leaves, 'sha256');
+        $directory->add(actor: $actorUrl);
+        $payloads = ['payload-1', 'payload-2', 'payload-3'];
+        foreach ($payloads as $payload) {
+            $directory->append('AddAuxData', [
+                'actor' => $actorUrl,
+                'aux-type' => 'test-type',
+                'aux-data' => $payload,
+            ]);
+        }
+        $tree = $directory->tree;
         $merkleRoot = $tree->getEncodedRoot();
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
@@ -1013,31 +998,27 @@ class VerifyTraitTest extends TestCase
         );
 
         $auxiliary = [];
-        foreach ($leaves as $i => $leaf) {
-            $proof = $tree->getInclusionProof($leaf);
-            $auxiliary[] = [
-                'aux-id' => 'aux-00' . ($i + 1),
-                'aux-type' => 'test-type',
-                'aux-data' => 'payload-' . ($i + 1),
+        foreach ($payloads as $i => $payload) {
+            $auxiliary[] = $directory->aux($i + 1) + [
+                'aux-data' => $payload,
                 'actor-id' => $actorUrl,
-                'inclusion-proof' => array_map(
-                    fn ($node) => Base64UrlSafe::encodeUnpadded($node),
-                    $proof->proof
-                ),
-                'merkle-leaf' => Base64UrlSafe::encodeUnpadded($leaf),
-                'leaf-index' => $proof->index
             ];
         }
 
         $auxInfoResponse = TestHelper::createAuxInfoWithProofsResponse(
-            $this->serverKey,
+            $directory->http,
             $actorUrl,
             $auxiliary,
             $merkleRoot,
             $tree->getSize()
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $auxInfoResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $result = $client->fetchAuxData('alice@example.com', 'test-type');
 
@@ -1048,30 +1029,23 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysHappyPath(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
-        // Generate two real Ed25519 keys
-        $key1 = SecretKey::generate()->getPublicKey();
-        $key2 = SecretKey::generate()->getPublicKey();
-
-        // Build a Merkle tree with leaf data for each key
-        $leaf1 = 'key-leaf-1';
-        $leaf2 = 'key-leaf-2';
-        $tree = new Tree([$leaf1, $leaf2], 'sha256');
+        $directory->add(actor: $actorUrl);
+        $directory->add($this->serverKey, $actorUrl, $directory->alice);
+        $key1 = $directory->alice->getPublicKey();
+        $key2 = $this->serverKey->getPublicKey();
+        $tree = $directory->tree;
         $merkleRoot = $tree->getEncodedRoot();
-
-        $proof1 = $tree->getInclusionProof($leaf1);
-        $proof2 = $tree->getInclusionProof($leaf2);
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
@@ -1079,43 +1053,26 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
+        $first = $directory->key(0) + ['trusted' => true];
+        $second = $directory->key(1) + ['trusted' => false];
+
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
-                'public-keys' => [
-                    [
-                        'public-key' => $key1->toString(),
-                        'key-id' => 'key-001',
-                        'trusted' => true,
-                        'inclusion-proof' => array_map(
-                            fn ($n) => Base64UrlSafe::encodeUnpadded($n),
-                            $proof1->proof
-                        ),
-                        'merkle-leaf' => Base64UrlSafe::encodeUnpadded($leaf1),
-                        'leaf-index' => $proof1->index,
-                    ],
-                    [
-                        'public-key' => $key2->toString(),
-                        'key-id' => 'key-002',
-                        'trusted' => false,
-                        'inclusion-proof' => array_map(
-                            fn ($n) => Base64UrlSafe::encodeUnpadded($n),
-                            $proof2->proof
-                        ),
-                        'merkle-leaf' => Base64UrlSafe::encodeUnpadded($leaf2),
-                        'leaf-index' => $proof2->index,
-                    ],
-                ],
+                'public-keys' => [$first, $second],
                 'merkle-root' => $merkleRoot,
-                'tree-size' => $tree->getSize(),
+                'tree-size' => (string) $tree->getSize(),
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
         );
 
-        $client->setHttpClient(
-            $this->createMockClient([$webFingerResponse, $keysResponse])
-        );
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $keysResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $result = $client->fetchPublicKeys('alice@example.com');
 
@@ -1125,16 +1082,18 @@ class VerifyTraitTest extends TestCase
         // First key
         $this->assertInstanceOf(VerifiedPublicKey::class, $result[0]);
         $this->assertSame($merkleRoot, $result[0]->merkleRoot);
-        $this->assertSame($proof1->index, $result[0]->leafIndex);
+        $this->assertSame(0, $result[0]->leafIndex);
         $this->assertSame(
             $key1->toString(),
             $result[0]->publicKey->toString()
         );
 
-        // Metadata preserved (minus proof fields and public-key)
+        // Do not propagate arbitrary trust flags or proof fields.
         $meta1 = $result[0]->publicKey->getMetadata();
-        $this->assertSame('key-001', $meta1['key-id']);
-        $this->assertTrue($meta1['trusted']);
+        $this->assertSame($first['key-id'], $meta1['key-id']);
+        $this->assertSame($first['created'], $meta1['created']);
+        $this->assertArrayNotHasKey('trusted', $meta1);
+        $this->assertArrayNotHasKey('entry', $meta1);
         $this->assertArrayNotHasKey('public-key', $meta1);
         $this->assertArrayNotHasKey('inclusion-proof', $meta1);
         $this->assertArrayNotHasKey('merkle-leaf', $meta1);
@@ -1143,34 +1102,38 @@ class VerifyTraitTest extends TestCase
         // Second key
         $this->assertInstanceOf(VerifiedPublicKey::class, $result[1]);
         $this->assertSame($merkleRoot, $result[1]->merkleRoot);
-        $this->assertSame($proof2->index, $result[1]->leafIndex);
+        $this->assertSame(1, $result[1]->leafIndex);
         $this->assertSame(
             $key2->toString(),
             $result[1]->publicKey->toString()
         );
         $meta2 = $result[1]->publicKey->getMetadata();
-        $this->assertSame('key-002', $meta2['key-id']);
-        $this->assertFalse($meta2['trusted']);
+        $this->assertSame($second['key-id'], $meta2['key-id']);
+        $this->assertSame($second['created'], $meta2['created']);
+        $this->assertArrayNotHasKey('trusted', $meta2);
+        $this->assertArrayNotHasKey('entry', $meta2);
+        $this->assertArrayNotHasKey('public-key', $meta2);
+        $this->assertArrayNotHasKey('inclusion-proof', $meta2);
+        $this->assertArrayNotHasKey('merkle-leaf', $meta2);
+        $this->assertArrayNotHasKey('leaf-index', $meta2);
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysTreeSizeCoercion(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/bob';
 
-        $key = SecretKey::generate()->getPublicKey();
-        $leaf = 'coercion-leaf';
-        $tree = new Tree([$leaf, 'pad'], 'sha256');
+        $directory->add(actor: $actorUrl);
+        $directory->add($this->serverKey, 'https://example.com/users/alice');
+        $tree = $directory->tree;
         $merkleRoot = $tree->getEncodedRoot();
-        $proof = $tree->getInclusionProof($leaf);
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'bob',
@@ -1178,44 +1141,42 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
+        $row = $directory->key(0);
+
         // tree-size as string "2" instead of int 2
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
-                'public-keys' => [[
-                    'public-key' => $key->toString(),
-                    'inclusion-proof' => array_map(
-                        fn ($n) => Base64UrlSafe::encodeUnpadded($n),
-                        $proof->proof
-                    ),
-                    'merkle-leaf' => Base64UrlSafe::encodeUnpadded($leaf),
-                    'leaf-index' => $proof->index,
-                ]],
+                'public-keys' => [$row],
                 'merkle-root' => $merkleRoot,
-                'tree-size' => (string)$tree->getSize(),
+                'tree-size' => (string) $tree->getSize(),
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
         );
 
-        $client->setHttpClient(
-            $this->createMockClient([$webFingerResponse, $keysResponse])
-        );
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $keysResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $result = $client->fetchPublicKeys('bob@example.com');
 
         $this->assertCount(1, $result);
+        $this->assertSame(2, $result[0]->treeSize);
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnNonStringMerkleRoot(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
@@ -1226,12 +1187,12 @@ class VerifyTraitTest extends TestCase
         );
 
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
                 'public-keys' => [],
                 'merkle-root' => 12345,
-                'tree-size' => 1
+                'tree-size' => '0'
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
         );
@@ -1239,20 +1200,20 @@ class VerifyTraitTest extends TestCase
         $client->setHttpClient($this->createMockClient([$webFingerResponse, $keysResponse]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid merkle-root format');
+        $this->expectExceptionMessage('Missing or invalid merkle-root');
 
         $client->fetchPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnNonArrayPublicKeys(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
@@ -1263,12 +1224,12 @@ class VerifyTraitTest extends TestCase
         );
 
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
                 'public-keys' => 'not-an-array',
-                'merkle-root' => 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
-                'tree-size' => 1
+                'merkle-root' => Wire::EMPTY,
+                'tree-size' => '0'
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
         );
@@ -1276,35 +1237,27 @@ class VerifyTraitTest extends TestCase
         $client->setHttpClient($this->createMockClient([$webFingerResponse, $keysResponse]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid public-keys format');
+        $this->expectExceptionMessage('Expected a list in public-keys');
 
         $client->fetchPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws RandomException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnFailedInclusionProof(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
-        $key = SecretKey::generate()->getPublicKey();
 
-        // Build a tree and get a valid proof
-        $leaf = 'test-leaf';
-        $tree = new Tree([$leaf, 'pad'], 'sha256');
-        $proof = $tree->getInclusionProof($leaf);
-
-        // Use a wrong Merkle root so proof verification fails
-        $wrongRoot = 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(
-            random_bytes(32)
-        );
+        $directory->add(actor: $actorUrl);
+        $directory->add($this->serverKey, $actorUrl, $directory->alice);
+        $tree = $directory->tree;
+        $merkleRoot = $tree->getEncodedRoot();
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
@@ -1312,42 +1265,40 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
+        $row = $directory->key(0);
+        $row['inclusion-proof'] = [Base64UrlSafe::encodeUnpadded(random_bytes(32))];
+
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
-                'public-keys' => [[
-                    'public-key' => $key->toString(),
-                    'inclusion-proof' => array_map(
-                        fn ($n) => Base64UrlSafe::encodeUnpadded($n),
-                        $proof->proof
-                    ),
-                    'merkle-leaf' => Base64UrlSafe::encodeUnpadded($leaf),
-                    'leaf-index' => $proof->index,
-                ]],
-                'merkle-root' => $wrongRoot,
-                'tree-size' => $tree->getSize(),
+                'public-keys' => [$row, $directory->key(1)],
+                'merkle-root' => $merkleRoot,
+                'tree-size' => (string) $tree->getSize(),
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $keysResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $keysResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Inclusion proof verification failed for public key');
+        $this->expectExceptionMessage('Inclusion proof verification failed');
 
         $client->fetchPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAuxDataThrowsOnNonStringMerkleRoot(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -1367,7 +1318,8 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
@@ -1378,12 +1330,12 @@ class VerifyTraitTest extends TestCase
         );
 
         $auxInfoResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
                 'auxiliary' => [],
                 'merkle-root' => 12345,
-                'tree-size' => 1
+                'tree-size' => '0'
             ],
             'fedi-e2ee:v1/api/actor/aux-info'
         );
@@ -1391,20 +1343,18 @@ class VerifyTraitTest extends TestCase
         $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid merkle-root format');
+        $this->expectExceptionMessage('Missing or invalid merkle-root');
 
         $client->fetchAuxData('alice@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAuxDataThrowsOnNonArrayAuxiliary(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -1424,7 +1374,8 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
@@ -1435,12 +1386,12 @@ class VerifyTraitTest extends TestCase
         );
 
         $auxInfoResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
                 'auxiliary' => 'not-an-array',
-                'merkle-root' => 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
-                'tree-size' => 1
+                'merkle-root' => Wire::EMPTY,
+                'tree-size' => '0'
             ],
             'fedi-e2ee:v1/api/actor/aux-info'
         );
@@ -1448,21 +1399,18 @@ class VerifyTraitTest extends TestCase
         $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid auxiliary format');
+        $this->expectExceptionMessage('Expected a list in auxiliary');
 
         $client->fetchAuxData('alice@example.com', 'test-type');
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws ExtensionException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAuxDataTreeSizeCoercion(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -1482,15 +1430,19 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
-        $auxLeaf = 'coercion-aux-leaf';
-        $leaves = [$auxLeaf, 'pad'];
-        $tree = new Tree($leaves, 'sha256');
+        $directory->add(actor: $actorUrl);
+        $directory->append('AddAuxData', [
+            'actor' => $actorUrl,
+            'aux-type' => 'test-type',
+            'aux-data' => 'test-payload',
+        ]);
+        $tree = $directory->tree;
         $merkleRoot = $tree->getEncodedRoot();
-        $proof = $tree->getInclusionProof($auxLeaf);
 
         $webFingerResponse = TestHelper::createWebFingerResponse(
             'alice',
@@ -1498,45 +1450,45 @@ class VerifyTraitTest extends TestCase
             $actorUrl
         );
 
+        $row = $directory->aux(1) + [
+            'aux-data' => 'test-payload',
+            'actor-id' => $actorUrl,
+        ];
+
         // tree-size as string instead of int
         $auxInfoResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
-                'auxiliary' => [[
-                    'aux-id' => 'aux-001',
-                    'aux-type' => 'test-type',
-                    'aux-data' => 'test-payload',
-                    'actor-id' => $actorUrl,
-                    'inclusion-proof' => array_map(
-                        fn ($node) => Base64UrlSafe::encodeUnpadded($node),
-                        $proof->proof
-                    ),
-                    'merkle-leaf' => Base64UrlSafe::encodeUnpadded($auxLeaf),
-                    'leaf-index' => $proof->index
-                ]],
+                'auxiliary' => [$row],
                 'merkle-root' => $merkleRoot,
-                'tree-size' => (string)$tree->getSize()
+                'tree-size' => (string) $tree->getSize()
             ],
             'fedi-e2ee:v1/api/actor/aux-info'
         );
 
-        $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
+        $client->setHttpClient($this->createMockClient([
+            $webFingerResponse,
+            $auxInfoResponse,
+            $directory->witnesses(),
+            $directory->page(),
+        ]));
 
         $result = $client->fetchAuxData('alice@example.com', 'test-type');
 
         $this->assertCount(1, $result);
+        $this->assertSame(2, $result[0]->treeSize);
     }
 
     /**
-     * @throws ClientException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchPublicKeysThrowsOnNonNumericTreeSize(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk);
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
+        $client = new ReadOnlyClient($directory->url, $serverPk);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
@@ -1547,11 +1499,11 @@ class VerifyTraitTest extends TestCase
         );
 
         $keysResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
                 'public-keys' => [],
-                'merkle-root' => 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
+                'merkle-root' => Wire::EMPTY,
                 'tree-size' => 'not-a-number'
             ],
             'fedi-e2ee:v1/api/actor/get-keys'
@@ -1560,20 +1512,18 @@ class VerifyTraitTest extends TestCase
         $client->setHttpClient($this->createMockClient([$webFingerResponse, $keysResponse]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid tree-size: must be positive');
+        $this->expectExceptionMessage('Invalid tree-size');
 
         $client->fetchPublicKeys('alice@example.com');
     }
 
     /**
-     * @throws ClientException
-     * @throws ExtensionException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     public function testFetchAuxDataThrowsOnNonNumericTreeSize(): void
     {
-        $serverPk = $this->serverKey->getPublicKey();
+        $directory = new Directory();
+        $serverPk = $directory->http->getPublicKey();
 
         $testExtension = new class() implements ExtensionInterface {
             public function getAuxDataType(): string
@@ -1593,7 +1543,8 @@ class VerifyTraitTest extends TestCase
         };
         $registry = new Registry();
         $registry->addAuxDataType($testExtension);
-        $client = new ReadOnlyClient('http://pkd.test', $serverPk, $registry);
+        $client = new ReadOnlyClient($directory->url, $serverPk, $registry);
+        $client->withVerification($directory->policy());
 
         $actorUrl = 'https://example.com/users/alice';
 
@@ -1604,11 +1555,11 @@ class VerifyTraitTest extends TestCase
         );
 
         $auxInfoResponse = TestHelper::createSignedJsonResponse(
-            $this->serverKey,
+            $directory->http,
             [
                 'actor-id' => $actorUrl,
                 'auxiliary' => [],
-                'merkle-root' => 'pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(str_repeat("\x00", 32)),
+                'merkle-root' => Wire::EMPTY,
                 'tree-size' => 'not-a-number'
             ],
             'fedi-e2ee:v1/api/actor/aux-info'
@@ -1617,7 +1568,7 @@ class VerifyTraitTest extends TestCase
         $client->setHttpClient($this->createMockClient([$webFingerResponse, $auxInfoResponse]));
 
         $this->expectException(ClientException::class);
-        $this->expectExceptionMessage('Invalid tree-size: must be positive');
+        $this->expectExceptionMessage('Invalid tree-size');
 
         $client->fetchAuxData('alice@example.com', 'test-type');
     }
@@ -1633,10 +1584,7 @@ class VerifyTraitTest extends TestCase
     }
 
     /**
-     * @throws ClientException
-     * @throws CryptoException
-     * @throws NotImplementedException
-     * @throws SodiumException
+     * @throws Throwable
      */
     #[DataProvider("hashFunctionProvider")]
     public function testHardCodedHashLengths(string $hashFunc): void
@@ -1662,6 +1610,10 @@ class VerifyTraitTest extends TestCase
 
         // We need to actually fail if the code is mutated:
         $proof = $tree->getInclusionProof('leaf1');
+        if ($hashFunc !== 'sha256') {
+            $this->expectException(ClientException::class);
+            $this->expectExceptionMessage('Unsupported hash function');
+        }
         $result = $client->verifyInclusionProof(
             $hashFunc,
             $merkleRoot,
@@ -1688,7 +1640,375 @@ class VerifyTraitTest extends TestCase
         $serverPk = $this->serverKey->getPublicKey();
         $client = new ReadOnlyClient('http://pkd.test', $serverPk);
         $encoded = (new Tree([], $hashFunc))->getEncodedRoot();
+        if ($hashFunc !== 'sha256') {
+            $this->expectException(ClientException::class);
+            $this->expectExceptionMessage('Unsupported hash function');
+        }
         $out = $client->decodeMerkleRoot($encoded, $hashFunc);
         $this->assertSame($zeroes, strlen($out));
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testV1RejectsOtherHashesAndLongRoots(): void
+    {
+        $client = new ReadOnlyClient(Directory::LOG, $this->serverKey->getPublicKey());
+        foreach (['sha384', 'sha512', 'blake2b'] as $hash) {
+            try {
+                $client->fetchPublicKeys(Directory::ALICE, $hash);
+                $this->fail('Non-v1 hash accepted');
+            } catch (ClientException $e) {
+                $this->assertStringContainsString('Unsupported hash', $e->getMessage());
+            }
+        }
+        $this->expectException(ClientException::class);
+        $client->decodeMerkleRoot('pkd-mr-v1:' . Base64UrlSafe::encodeUnpadded(random_bytes(33)), 'sha256');
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testInsertionRootsAtEveryPositionThroughNineLeaves(): void
+    {
+        $entries = [];
+        $prefixes = [];
+        for ($size = 1; $size <= 9; ++$size) {
+            $entries[] = random_bytes(2484);
+            $tree = new Tree($entries);
+            $prefixes[] = $tree->getEncodedRoot();
+            $head = new Head($size, $tree->getEncodedRoot());
+            foreach ($entries as $index => $entry) {
+                $proof = $tree->getInclusionProof($entry);
+                $row = (object) [
+                    'leaf-index' => (string) $index,
+                    'tree-size' => (string) $size,
+                    'merkle-root' => $head->root,
+                    'entry' => Base64UrlSafe::encodeUnpadded($entry),
+                    'inclusion-proof' => $proof->jsonSerialize()['proof'],
+                ];
+                $this->assertSame($index, $head->inclusion($row, $prefixes[$index]));
+            }
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testStrictTreeCoordinates(): void
+    {
+        foreach ([0, 1, false, null, '-1', '01', '+1', ' 1', "1\n", '1e1', '9223372036854775808'] as $bad) {
+            foreach (['tree-size', 'leaf-index'] as $field) {
+                try {
+                    Wire::coordinate((object) [$field => $bad], $field);
+                    $this->fail('Invalid coordinate accepted');
+                } catch (ClientException $e) {
+                    $this->assertStringContainsString($field, $e->getMessage());
+                }
+            }
+        }
+        $this->assertSame(PHP_INT_MAX, Wire::coordinate((object) ['n' => '9223372036854775807'], 'n'));
+        $this->expectException(ClientException::class);
+        new Head(0, Wire::FIRST);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testAuthenticatedEmptyAndSignedNotFoundAreDifferent(): void
+    {
+        $directory = new Directory();
+        $client = $directory->client([$directory->keys([]), $directory->witnesses()]);
+        $result = $client->lookupPublicKeys(Directory::ALICE);
+
+        $this->assertSame([], $result->items);
+        $this->assertSame(Wire::EMPTY, $result->head->root);
+
+        $missing = TestHelper::createSignedResponse(
+            $directory->http,
+            404,
+            ['Content-Type' => 'application/json'],
+            json_encode([
+                '!pkd-context' => 'fedi-e2ee:v1/api/error',
+                'error' => 'not_found',
+                'message' => 'No data',
+            ])
+        );
+
+        $this->expectException(UnknownState::class);
+        $this->expectExceptionCode(404);
+        $directory->client([$missing])->fetchPublicKeys(Directory::ALICE);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testChangedBodyStatusMissingCoverageAndDuplicateNames(): void
+    {
+        $directory = new Directory();
+        $valid = $directory->keys([]);
+        $body = (string) $valid->getBody();
+        $headers = ['Content-Type' => 'application/json'];
+        $httpKey = $directory->http;
+        $bad = [
+            $valid->withBody(Utils::streamFor($body . ' ')),
+            $valid->withStatus(404),
+            TestHelper::createSignedResponse($httpKey, 200, $headers, $body, ['@status', 'content-type']),
+            TestHelper::createSignedResponse($httpKey, 200, $headers, $body, ['content-digest', 'content-type']),
+            TestHelper::createSignedResponse($httpKey, 200, $headers, '{"actor-\u0069d":"x",' . substr($body, 1)),
+        ];
+        foreach ($bad as $response) {
+            try {
+                $directory->client([$response])->fetchPublicKeys(Directory::ALICE);
+                $this->fail('Invalid response authenticated');
+            } catch (ClientException $e) {
+                $this->assertMatchesRegularExpression('/HTTP Signature|Invalid JSON/', $e->getMessage());
+            }
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testTwoRequiredHttpLabelsUseIndependentBases(): void
+    {
+        $directory = new Directory();
+        $response = $directory->keys([]);
+        $dual = (new HttpSignature('pq'))->sign(
+            $this->serverKey,
+            $response,
+            ['content-digest', 'content-type', '@status']
+        );
+        $client = $directory->client([])->withHttpSignatures([
+            'sig1' => $directory->http->getPublicKey(),
+            'pq' => $this->serverKey->getPublicKey(),
+        ]);
+        $client->verifyHttpSignature($dual);
+        $this->expectException(ClientException::class);
+        $client->verifyHttpSignature($response);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testWrongActorContextAndListShape(): void
+    {
+        $directory = new Directory();
+        $fields = $directory->head() + ['actor-id' => Directory::ALICE, 'public-keys' => []];
+        foreach ([
+            $directory->keys([], strtolower(Directory::ALICE)),
+            $directory->keys([], rtrim(Directory::ALICE, '/')),
+            $directory->signed('actor/aux-info', $fields),
+            $directory->signed('actor/get-keys', ['public-keys' => (object) []] + $fields),
+            $directory->signed('actor/get-keys', ['tree-size' => 0] + $fields),
+            $directory->signed('actor/get-keys', ['merkle-root' => Wire::FIRST] + $fields),
+        ] as $response) {
+            try {
+                $directory->client([$response, $directory->witnesses()])->fetchPublicKeys(Directory::ALICE);
+                $this->fail('Accepted incorrect lookup');
+            } catch (ClientException $e) {
+                $this->assertNotInstanceOf(UnknownState::class, $e);
+            }
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testWitnessThresholdIdentityAndFreshness(): void
+    {
+        $directory = new Directory();
+        $quorum = new Policy(
+            Directory::LOG,
+            [$directory->log->getPublicKey()],
+            [
+                'W' => $directory->witness->getPublicKey(),
+                'other' => $this->serverKey->getPublicKey(),
+            ],
+            2,
+            $directory->store
+        );
+        $token = $directory->observation();
+        $cases = [
+            [[$token, $token], $quorum],
+            [[$directory->observation(400)], $directory->policy()],
+            [[$directory->observation(-100)], $directory->policy()],
+        ];
+
+        foreach ($cases as [$tokens, $policy]) {
+            $client = $directory->client([$directory->keys([]), $directory->witnesses($tokens)], policy: $policy);
+            try {
+                $client->fetchPublicKeys(Directory::ALICE);
+                $this->fail('Expected witness failure');
+            } catch (UnknownState $e) {
+                $this->assertStringContainsString('distinct, fresh', $e->getMessage());
+            }
+        }
+        $this->assertNull($directory->store->load(Directory::LOG));
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testAlteredRowOrProofCannotReuseGenuineEnrollment(): void
+    {
+        $directory = new Directory();
+        $directory->add();
+        $row = $directory->key(0);
+        $client = $directory->client([$directory->keys([$row]), $directory->witnesses(), $directory->page()]);
+        $result = $client->fetchPublicKeys(Directory::ALICE);
+        $this->assertSame($directory->alice->getPublicKey()->toString(), $result[0]->publicKey->toString());
+        $before = $directory->store->load(Directory::LOG);
+        foreach ([
+            ['public-key' => $this->serverKey->getPublicKey()->toString()],
+            ['tree-size' => '2'],
+            ['merkle-root' => Wire::EMPTY],
+            ['leaf-index' => 0],
+            ['leaf-index' => '1'],
+            ['entry' => substr($row['entry'], 0, -4)],
+            ['inclusion-proof' => ['bad']],
+            ['record-root' => Wire::EMPTY],
+            ['actor-id' => Directory::BOB],
+            ['key-id' => 'bad'],
+        ] as $change) {
+            try {
+                $client = $directory->client([$directory->keys([$change + $row]), $directory->witnesses()]);
+                $client->fetchPublicKeys(Directory::ALICE);
+                $this->fail('Accepted tampered ' . key($change));
+            } catch (ClientException $e) {
+                $this->assertNotInstanceOf(UnknownState::class, $e);
+            }
+            $this->assertSame($before, $directory->store->load(Directory::LOG));
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testHttpAndWitnessKeysDoNotAuthorizeLogEntries(): void
+    {
+        $directory = new Directory();
+        $directory->add();
+        $wrongKey = new Policy(
+            Directory::LOG,
+            [$directory->witness->getPublicKey()],
+            ['W' => $directory->witness->getPublicKey()],
+            1,
+            $directory->store
+        );
+        try {
+            $responses = [$directory->keys([$directory->key(0)]), $directory->witnesses(), $directory->page()];
+            $directory->client($responses, policy: $wrongKey)->fetchPublicKeys(Directory::ALICE);
+            $this->fail('Wrong directory key accepted');
+        } catch (ClientException $e) {
+            $this->assertStringContainsString('directory signature', $e->getMessage());
+            $this->assertNull($directory->store->load(Directory::LOG));
+        }
+        $this->expectException(UnknownState::class);
+        (new ReadOnlyClient(Directory::LOG, $directory->http->getPublicKey()))
+            ->fetchPublicKeys(Directory::ALICE);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testDetailChecksRevocationFieldsIdentifierAndMembership(): void
+    {
+        $directory = new Directory();
+        $directory->add();
+        $row = $directory->key(0) + ['actor-id' => Directory::ALICE, 'revoked' => null, 'revoke-root' => null];
+        $id = $row['key-id'];
+        $client = $directory->client([
+            $directory->signed('actor/key-info', $row),
+            $directory->witnesses(),
+            $directory->page(),
+        ]);
+        $key = $client->fetchPublicKeyByID(Directory::ALICE, $id);
+        $this->assertSame($directory->alice->getPublicKey()->getBytes(), $key->publicKey->getBytes());
+        $this->assertSame($row['record-root'], $key->recordRoot);
+        foreach ([
+            ['revoke-root' => ''],
+            ['revoked' => (string) time()],
+            ['key-id' => Base64UrlSafe::encodeUnpadded(random_bytes(32))],
+        ] as $change) {
+            try {
+                $directory->client([$directory->signed('actor/key-info', $change + $row)])
+                    ->fetchPublicKeyByID(Directory::ALICE, $id);
+                $this->fail('Invalid detail accepted');
+            } catch (ClientException $e) {
+                $this->assertStringContainsString('detail response', $e->getMessage());
+            }
+        }
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testAdmissionRequiresCorrectSignerAndRecentPrefix(): void
+    {
+        $directory = new Directory();
+        $directory->add();
+        $client = $directory->client([
+            $directory->keys([$directory->key(0)]),
+            $directory->witnesses(),
+            $directory->page(),
+        ]);
+        $client->lookupPublicKeys(Directory::ALICE);
+        $saved = $directory->store->load(Directory::LOG);
+        $directory->add($this->serverKey);
+        try {
+            $client = $directory->client([
+                $directory->keys([$directory->key(0), $directory->key(1)]),
+                $directory->witnesses(),
+                $directory->page(1),
+            ]);
+            $client->lookupPublicKeys(Directory::ALICE);
+            $this->fail('Second self-signed enrollment accepted');
+        } catch (ClientException $e) {
+            $this->assertStringContainsString('authorized signer', $e->getMessage());
+            $this->assertSame($saved, $directory->store->load(Directory::LOG));
+        }
+
+        $directory = new Directory();
+        $directory->add();
+        $directory->append('Fireproof', ['actor' => Directory::ALICE], recent: Wire::FIRST);
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('admission root');
+        $client = $directory->client([
+            $directory->keys([$directory->key(0)]),
+            $directory->witnesses(),
+            $directory->page(),
+        ]);
+        $client->lookupPublicKeys(Directory::ALICE);
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testMissingDisclosureWrongCommitmentAndMissingContinuity(): void
+    {
+        $directory = new Directory();
+        $directory->add();
+        $original = $directory->history[0]['message'];
+        $directory->history[0]['message'] = null;
+        $unknown = $directory->page();
+        $directory->history[0]['message'] = $original;
+        $directory->history[0]['message']['message']['actor'] = Directory::BOB;
+        $cases = [
+            [$unknown, UnknownState::class],
+            [$directory->page(1), UnknownState::class],
+            [$directory->page(), ClientException::class],
+        ];
+
+        foreach ($cases as [$page, $expectedException]) {
+            try {
+                $client = $directory->client([$directory->keys([]), $directory->witnesses(), $page]);
+                $client->fetchPublicKeys(Directory::ALICE);
+                $this->fail('Incomplete history produced absence');
+            } catch (ClientException $e) {
+                $this->assertSame($expectedException, $e::class);
+                $this->assertNull($directory->store->load(Directory::LOG));
+            }
+        }
     }
 }

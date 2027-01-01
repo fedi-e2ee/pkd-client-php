@@ -48,8 +48,11 @@ use function fclose, fsockopen, json_decode, json_encode;
 #[Group('integration')]
 class EndUserClientTest extends TestCase
 {
-    private const MINI_FEDI_PORT = 65233;
-    private const PKD_SERVER_PORT = 65234;
+    private const int MINI_FEDI_PORT = 65233;
+    private const int PKD_SERVER_PORT = 65234;
+    private const array PKD_SERVER_OPTIONS = [
+        'headers' => ['Host' => 'localhost']
+    ];
 
     private function isServerRunning(int $port): bool
     {
@@ -735,7 +738,7 @@ class EndUserClientTest extends TestCase
         }
 
         $httpClient = new HttpClient();
-        $response = $httpClient->get($this->getPkdServerUrl() . '/api/server-public-key');
+        $response = $httpClient->get($this->getPkdServerUrl() . '/api/server-public-key', self::PKD_SERVER_OPTIONS);
 
         $this->assertSame(200, $response->getStatusCode());
         $body = json_decode($response->getBody()->getContents(), true);
@@ -750,7 +753,10 @@ class EndUserClientTest extends TestCase
         }
 
         $httpClient = new HttpClient();
-        $response = $httpClient->get($this->getPkdServerUrl() . '/api/history');
+        $response = $httpClient->get(
+            $this->getPkdServerUrl() . '/api/history',
+            self::PKD_SERVER_OPTIONS
+        );
 
         $this->assertSame(200, $response->getStatusCode());
         $body = json_decode($response->getBody()->getContents(), true);
@@ -765,7 +771,10 @@ class EndUserClientTest extends TestCase
         }
 
         $httpClient = new HttpClient();
-        $response = $httpClient->get($this->getPkdServerUrl() . '/api/extensions');
+        $response = $httpClient->get(
+            $this->getPkdServerUrl() . '/api/extensions',
+            self::PKD_SERVER_OPTIONS
+        );
 
         $this->assertSame(200, $response->getStatusCode());
         $body = json_decode($response->getBody()->getContents(), true);

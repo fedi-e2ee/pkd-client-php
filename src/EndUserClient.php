@@ -33,7 +33,7 @@ use GuzzleHttp\Exception\GuzzleException;
 use JsonException as BaseJsonException;
 use Psr\Http\Message\ResponseInterface;
 use SodiumException;
-use function is_null, rtrim, time;
+use function hash, hash_equals, is_null, rtrim, time;
 
 /**
  * This class should be used by end users, not fediverse instance software.
@@ -192,6 +192,11 @@ final class EndUserClient extends AbstractClient
                 throw new ClientException('Unexpected revocation context');
             }
             Wire::timestamp($message, 'time');
+            $digest = Wire::bytes(Wire::field($message, 'revocation-token-hash'), 32);
+            if (!hash_equals(hash('sha256', $revocationToken, true), $digest)) {
+                throw new ClientException('Revocation token hash mismatch');
+            }
+            $response->getBody()->rewind();
             return $response;
         }
         if ($response->getStatusCode() !== 204) {

@@ -49,6 +49,7 @@ use PHPUnit\Framework\TestCase;
 use Throwable;
 use function array_map,
     end,
+    hash,
     hash_hmac,
     json_decode,
     json_encode,
@@ -832,14 +833,17 @@ class PublishTraitTest extends TestCase
     public function testDirectRevocationDoesNotRequireAnActorOrSecret(): void
     {
         $client = new EndUserClient(Directory::LOG, $this->http->getPublicKey());
+        $token = (new Revocation())->revokeThirdParty($this->sk);
         $response = TestHelper::createSignedJsonResponse(
             $this->http,
-            ['time' => (string) time()],
+            [
+                'time' => (string) time(),
+                'revocation-token-hash' => Base64UrlSafe::encodeUnpadded(hash('sha256', $token, true)),
+            ],
             'fedi-e2ee:v1/api/revoke'
         );
         $client->setHttpClient($this->createMockClient([$response]));
-        $token = (new Revocation())->revokeThirdParty($this->sk);
-        $client->submitRevocation($token);
+        $this->assertSame(200, $client->submitRevocation($token)->getStatusCode());
         $post = $this->requests[0]['request'];
         $this->assertSame('/api/revoke', $post->getUri()->getPath());
         $body = json_decode((string) $post->getBody(), true);
@@ -847,5 +851,35 @@ class PublishTraitTest extends TestCase
         $this->assertSame('fedi-e2ee:v1/api/revoke', $body['!pkd-context']);
         $this->assertArrayNotHasKey('actor', $body);
         $this->assertFalse($post->hasHeader('Signature'));
+    }
+
+    /**
+     * @throws Throwable
+     */
+    public function testDirectRevocationRejectsUnboundAcknowledgements(): void
+    {
+        $client = new EndUserClient(Directory::LOG, $this->pk);
+        $revocation = new Revocation();
+        $first = $revocation->revokeThirdParty($this->sk);
+        $second = $revocation->revokeThirdParty(SecretKey::generate());
+        $context = 'fedi-e2ee:v1/api/revoke';
+        $time = ['time' => (string) time()];
+        $receipt = TestHelper::createSignedJsonResponse($this->http, $time + [
+            'revocation-token-hash' => Base64UrlSafe::encodeUnpadded(hash('sha256', $first, true)),
+        ], $context);
+        $unbound = TestHelper::createSignedJsonResponse($this->http, $time, $context);
+        $client->setHttpClient($this->createMockClient([$receipt, $receipt, $unbound]));
+        $this->assertSame(200, $client->submitRevocation($first)->getStatusCode());
+
+        try {
+            $client->submitRevocation($second);
+            $this->fail('Accepted a revocation acknowledgement for a different token');
+        } catch (ClientException $e) {
+            $this->assertSame('Revocation token hash mismatch', $e->getMessage());
+        }
+
+        $this->expectException(ClientException::class);
+        $this->expectExceptionMessage('Missing or invalid revocation-token-hash');
+        $client->submitRevocation($second);
     }
 }

@@ -105,7 +105,7 @@ jobs:
           curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null \
             'http://127.0.0.1:65233/.well-known/webfinger?resource=acct:test@127.0.0.1:65233'
           curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null \
-            http://127.0.0.1:65234/api/history
+            -H 'Host: localhost' http://127.0.0.1:65234/api/history
 
       - name: Run Integration Tests
         run: ./vendor/bin/phpunit --fail-on-skipped tests/integration
